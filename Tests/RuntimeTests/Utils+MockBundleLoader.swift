@@ -80,6 +80,9 @@ final class MockBundleLoaderRegistry: @unchecked Sendable {
 
 // MARK: - Mock Bundle Loader
 
+/// Scripting this error makes ``OPA/MockBundleLoader`` report a 304 Not Modified.
+struct MockNotModified: Error {}
+
 extension OPA {
     /// A ``OPA/BundleLoader`` implementation that returns scripted results.
     ///
@@ -101,6 +104,7 @@ extension OPA {
         func load() async -> OPA.BundleUpdate {
             switch MockBundleLoaderRegistry.shared.nextResult(for: id) {
             case .success(let bundle): return .downloaded(bundle, etag: nil, size: nil)
+            case .failure(is MockNotModified): return .notModified(etag: nil)
             case .failure(let error): return .failed(error)
             }
         }

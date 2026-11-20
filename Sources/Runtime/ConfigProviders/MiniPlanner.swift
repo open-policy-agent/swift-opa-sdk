@@ -14,12 +14,9 @@ internal enum MiniPlanner {
     static func generate(query: String) throws -> IR.Policy {
         let entrypoint = try queryToEntryPoint(query)
 
-        // Plan name follows the existing entrypoint convention: bare `data`
-        // stays as `"data"`, otherwise segments are slash-joined.
-        let segments: [String] =
-            entrypoint == "data"
-            ? []
-            : entrypoint.split(separator: "/").map(String.init)
+        // Lookup segments come from the query, not the plan name, because
+        // `data` and `data.data` share the entrypoint `data`.
+        let segments = query.dropFirst("data".count + 1).split { $0 == "." || $0 == "/" }.map(String.init)
 
         // Static strings layout:
         //   index 0           -> "result" (key for the wrapper object)
@@ -116,6 +113,7 @@ internal enum MiniPlanner {
     }
 }
 
+/// Maps a query (`data`, `data.a.b`, or `data/a/b`) to its slash-form plan entrypoint.
 func queryToEntryPoint(_ query: String) throws -> String {
     let prefix = "data"
     guard query.hasPrefix(prefix) else {
@@ -125,5 +123,11 @@ func queryToEntryPoint(_ query: String) throws -> String {
         // done!
         return query
     }
-    return query.dropFirst(prefix.count + 1).replacingOccurrences(of: ".", with: "/")
+    // The prefix must end at a path separator, so `dataX.y` and `database` are rejected.
+    let rest = query.dropFirst(prefix.count)
+    guard rest.first == "." || rest.first == "/" else {
+        throw RuntimeError(
+            code: .internalError, message: "unsupported query: \(query), must be 'data' or a path under it")
+    }
+    return String(rest.dropFirst().map { $0 == "." ? "/" : $0 })
 }

@@ -365,14 +365,38 @@ struct DiscoveryConfigProviderTests {
         }
     }
 
+    // MARK: - Discovery Query Tests
+
+    @Suite("DiscoveryQuery")
+    struct DiscoveryQueryTests {
+
+        @Test(
+            "discoveryQuery maps decisions to data queries",
+            arguments: [
+                (nil, "data"),
+                ("", "data"),
+                ("/", "data"),
+                ("//", "data"),
+                ("example/discovery", "data.example.discovery"),
+                ("/example/discovery/", "data.example.discovery"),
+                ("data", "data.data"),
+                ("data/x", "data.data.x"),
+                ("data.x", "data.data.x"),
+            ] as [(String?, String)])
+        func discoveryQueryForDecision(decision: String?, expected: String) {
+            #expect(OPA.DiscoveryConfigProvider.discoveryQuery(forDecision: decision) == expected)
+        }
+    }
+
     // MARK: - Plan Injection / Validation Tests
 
-    /// Covers the three ways a discovery bundle can interact with the
-    /// configured `discovery.decision` entrypoint:
-    ///   (a) plan present + name matches -> bundle used as-is
+    /// Covers how a discovery bundle can interact with the configured
+    /// `discovery.decision` entrypoint:
+    ///   (a) plan present + name matches -> load succeeds with the bundle's plan
     ///   (b) plan present + name does not match -> load() fails with a
     ///       descriptive error rather than silently overriding the bundle
-    ///   (c) no plan present -> a ``MiniPlanner``-generated fallback plan
+    ///   (c) plan present but undecodable -> load() fails while preparing
+    ///   (d) no plan present -> a ``MiniPlanner``-generated fallback plan
     ///       is injected so data-only bundles resolve against their data tree
     @Suite("PlanInjection")
     struct PlanInjectionTests {
@@ -398,11 +422,60 @@ struct DiscoveryConfigProviderTests {
             )
         }
 
-        /// Decodes the LoadTests boot-config template with a given mock ID.
-        static func makeBootConfig(mockID: String) throws -> OPA.Config {
-            let json = LoadTests.bootConfigTemplate.replacingOccurrences(
-                of: "__MOCK_ID__", with: mockID)
-            return try JSONDecoder().decode(OPA.Config.self, from: Data(json.utf8))
+        /// Loads `bundle` once through a provider built from the LoadTests boot-config template.
+        static func load(_ bundle: OPA.Bundle) async throws -> Result<OPA.Config, any Swift.Error> {
+            try await loadSequence([.success(bundle)])[0]
+        }
+
+        /// Runs one `load()` per scripted loader result through a single provider.
+        static func loadSequence(
+            _ scripted: [Result<OPA.Bundle, any Error>]
+        ) async throws -> [Result<OPA.Config, any Swift.Error>] {
+            let mockID = MockBundleLoaderRegistry.shared.register(scripted: scripted)
+            defer { MockBundleLoaderRegistry.shared.unregister(id: mockID) }
+            let json = LoadTests.bootConfigTemplate.replacingOccurrences(of: "__MOCK_ID__", with: mockID)
+            var provider = try OPA.DiscoveryConfigProvider(
+                bootConfig: try JSONDecoder().decode(OPA.Config.self, from: Data(json.utf8)),
+                bundleLoaders: [OPA.MockBundleLoader.self]
+            )
+            var results: [Result<OPA.Config, any Swift.Error>] = []
+            for _ in scripted {
+                results.append(await provider.load())
+            }
+            return results
+        }
+
+        @Test("304s and identical re-downloads reuse the last prepare, including its failure")
+        func notModifiedReusesLastPrepare() async throws {
+            let good = try makeDiscoveryBundle(
+                decisionPath: "discovery/config",
+                configDataPath: "my/discovery/data/path",
+                configJSON: #"{ "labels": { "env": "prod" } }"#
+            )
+            let mismatched = try makeDiscoveryBundle(
+                decisionPath: "different/path",
+                configDataPath: "some/data/path",
+                configJSON: #"{ "labels": { "env": "prod" } }"#
+            )
+
+            let results = try await Self.loadSequence([
+                .success(good), .failure(MockNotModified()), .success(good),
+                .success(mismatched), .failure(MockNotModified()), .success(mismatched),
+            ])
+            for i in [0, 1, 2] {
+                guard case .success(let merged) = results[i] else {
+                    Issue.record("load \(i): expected success, got \(results[i])")
+                    continue
+                }
+                #expect(merged.labels["env"] == "prod")
+            }
+            for i in [3, 4, 5] {
+                guard case .failure(let error) = results[i] else {
+                    Issue.record("load \(i): expected failure, got \(results[i])")
+                    continue
+                }
+                #expect((error as? RuntimeError)?.code == .invalidArgumentError, "load \(i): \(error)")
+            }
         }
 
         @Test("Plan present + decision matches plan name -> load succeeds")
@@ -417,15 +490,7 @@ struct DiscoveryConfigProviderTests {
                     """
             )
 
-            let mockID = MockBundleLoaderRegistry.shared.register(scripted: [.success(bundle)])
-            defer { MockBundleLoaderRegistry.shared.unregister(id: mockID) }
-
-            var provider = try OPA.DiscoveryConfigProvider(
-                bootConfig: try Self.makeBootConfig(mockID: mockID),
-                bundleLoaders: [OPA.MockBundleLoader.self]
-            )
-
-            let result = await provider.load()
+            let result = try await Self.load(bundle)
             guard case .success(let merged) = result else {
                 Issue.record("Expected success, got \(result)")
                 return
@@ -446,15 +511,7 @@ struct DiscoveryConfigProviderTests {
                     """
             )
 
-            let mockID = MockBundleLoaderRegistry.shared.register(scripted: [.success(bundle)])
-            defer { MockBundleLoaderRegistry.shared.unregister(id: mockID) }
-
-            var provider = try OPA.DiscoveryConfigProvider(
-                bootConfig: try Self.makeBootConfig(mockID: mockID),
-                bundleLoaders: [OPA.MockBundleLoader.self]
-            )
-
-            let result = await provider.load()
+            let result = try await Self.load(bundle)
             guard case .failure(let error) = result else {
                 Issue.record("Expected failure, got \(result)")
                 return
@@ -466,6 +523,23 @@ struct DiscoveryConfigProviderTests {
             #expect(msg.contains("discovery/config"), "error should name the expected entrypoint: \(msg)")
         }
 
+        @Test("Plan present but undecodable -> load fails")
+        func planUndecodableErrors() async throws {
+            let bundle = try OPA.Bundle(
+                manifest: OPA.Manifest(revision: UUID().uuidString, roots: ["discovery"]),
+                planFiles: [Rego.BundleFile(url: URL(string: "/plan.json")!, data: Data("{not json".utf8))],
+                regoFiles: [],
+                data: .object([:])
+            )
+
+            let result = try await Self.load(bundle)
+            guard case .failure(let error) = result else {
+                Issue.record("Expected failure, got \(result)")
+                return
+            }
+            #expect((error as? RegoError)?.code == .bundleInitializationError, "unexpected error: \(error)")
+        }
+
         @Test("Plan missing -> MiniPlanner fallback resolves data-only bundle")
         func planMissingInjectsMiniPlanner() async throws {
             let bundle = try Self.makeDataOnlyDiscoveryBundle(
@@ -474,15 +548,7 @@ struct DiscoveryConfigProviderTests {
                     """
             )
 
-            let mockID = MockBundleLoaderRegistry.shared.register(scripted: [.success(bundle)])
-            defer { MockBundleLoaderRegistry.shared.unregister(id: mockID) }
-
-            var provider = try OPA.DiscoveryConfigProvider(
-                bootConfig: try Self.makeBootConfig(mockID: mockID),
-                bundleLoaders: [OPA.MockBundleLoader.self]
-            )
-
-            let result = await provider.load()
+            let result = try await Self.load(bundle)
             guard case .success(let merged) = result else {
                 Issue.record("Expected success, got \(result)")
                 return
