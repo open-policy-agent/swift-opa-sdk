@@ -24,13 +24,13 @@ extension OPA {
     ///
     /// ## Concurrency
     ///
-    /// `Runtime` is a `final class` that conforms to `Sendable`. All
-    /// internal mutable state lives in a single `State` struct guarded by
-    /// one `Mutex<State>`. The lock is never held across an `await`, so
-    /// all long-running async work (bundle/config fetches, query
-    /// preparation, evaluation) runs lock-free; the lock is taken only
-    /// for short, synchronous critical sections that read or publish
-    /// snapshots and bump generation counters.
+    /// `Runtime` is a `final class` that conforms to `Sendable`. Config state
+    /// lives in one `Mutex<State>`, and bundle state lives in its own
+    /// `Mutex<BundleStore>`. Neither lock is held
+    /// across an `await`, so all long-running async work (bundle/config
+    /// fetches, bundle set preparation, evaluation) runs lock-free. The locks
+    /// are taken only for short, synchronous critical sections that read or
+    /// publish snapshots.
     ///
     /// ## Lifecycle
     ///
@@ -50,9 +50,11 @@ extension OPA {
     /// runtimeTask.cancel()
     /// ```
     ///
-    /// You can also use the Runtime without calling `run()` — it will
-    /// function with whatever bundles were loaded at init time, but
-    /// config providers and bundle polling will not be active.
+    /// Bundles are only loaded while `run()` is active, and several `run()`
+    /// calls may share one Runtime. One activation task, which lives as long
+    /// as the Runtime, enforces each download. A downloaded
+    /// bundle set becomes active once it prepares successfully, and the last
+    /// good set stays active if a newer one fails.
     public final class Runtime: Sendable {
         // MARK: Immutable state
 
@@ -64,7 +66,7 @@ extension OPA {
         public let instanceID: String
 
         /// A set of additional builtins that will be provided to the Engine
-        /// during query preparation.
+        /// when bundles are prepared.
         public let customBuiltins: [String: Rego.BuiltinImpl]
 
         /// Custom HTTP headers set on every request made by HTTP-based
@@ -103,33 +105,19 @@ extension OPA {
             // --- Configuration ---
             var activeConfig: OPA.Config
             var latestConfig: Result<OPA.Config, any Swift.Error>?
-            /// Monotonic counter incremented on every config change.
-            var configGeneration: UInt64
             /// Optional config provider (e.g. discovery) that produces
             /// configuration updates over time. Built at init from the boot
             /// config or injected directly as an init parameter.
             var configProvider: (any OPA.ConfigProvider)?
-
-            // --- Bundles ---
-            /// The source of truth for active bundle state.
-            var bundleStore = OPA.BundleStore()
-
-            // --- Queries / Prepared queries ---
-            /// Set of "always on" queries that will be automatically prepared
-            /// on bundle changes.
-            var queries: Set<String>
-            /// Cache for prepared queries. Invalidated when bundles change.
-            /// FUTURE: Optimization opportunity — invalidate only the
-            /// affected *subset* of queries.
-            var preparedQueries: [String: OPA.Engine.PreparedQuery] = [:]
-            /// Monotonic counter incremented on every query set change.
-            var queryGeneration: UInt64
-            /// Bundle generation observed at the last successful prepare.
-            var preparedBundleGeneration: UInt64 = 0
-            /// Query generation observed at the last successful prepare.
-            var preparedQueryGeneration: UInt64 = 0
         }
         private let state: Mutex<State>
+
+        /// The downloaded and enforced bundles. Only the activation task should be
+        /// changing what is enforced.
+        let bundleStore = Mutex(OPA.BundleStore())
+        /// Wakes the activation task. A waiter resumes once the store has no
+        /// unhandled changes.
+        private let activationWakeups: AsyncStream<CheckedContinuation<Void, Never>?>.Continuation
 
         // MARK: Public synchronous accessors
         //
@@ -148,25 +136,27 @@ extension OPA {
 
         /// Snapshot of the currently-active (enforced) bundles.
         public var bundles: [String: OPA.Bundle] {
-            state.withLock { $0.bundleStore.bundles }
+            bundleStore.withLock { $0.bundles }
         }
 
         /// Snapshot of every configured bundle's status paired with its live
         /// bundle payload.
         public func activeBundles() -> [String: OPA.BundleStatus] {
-            state.withLock { $0.bundleStore.activeBundles() }
+            bundleStore.withLock { $0.activeBundles() }
         }
 
         /// Cheaper metadata-only snapshot (no bundle payloads copied), modeled on
         /// OPA's Status API `"bundles"` section.
         public func activeBundleMetadata() -> [String: OPA.BundleStatusMetadata] {
-            state.withLock { $0.bundleStore.activeBundleMetadata() }
+            bundleStore.withLock { $0.activeBundleMetadata() }
         }
 
-        /// Snapshot of the registered query set.
-        public var queries: Set<String> {
-            state.withLock { $0.queries }
-        }
+        /// Always empty, since every entrypoint is prepared when its bundles activate.
+        @available(
+            *, deprecated,
+            message: "Every entrypoint is prepared when its bundles activate, so queries need no registering."
+        )
+        public var queries: Set<String> { [] }
 
         /// The async-only builtins registered with this Runtime, derived from ``customBuiltins``.
         public var customAsyncBuiltins: [String: Rego.AsyncBuiltin] {
@@ -196,7 +186,6 @@ extension OPA {
         ///
         /// - Parameters:
         ///   - config: The boot configuration.
-        ///   - queries: Initial set of queries to prepare after bundles are loaded.
         ///   - instanceID: An identifier for this Runtime instance.
         ///   - headers: Custom HTTP headers to set on every request made by
         ///     HTTP-based bundle loaders, including the discovery bundle loader.
@@ -205,10 +194,9 @@ extension OPA {
         ///   - configProvider: An optional config provider. If nil and `config.discovery`
         ///     is set, a ``DiscoveryConfigProvider`` is created automatically.
         ///   - customBuiltins: A dictionary of custom `Rego.BuiltinImpl` implementations
-        ///     to use with the `OPA.Engine` at query preparation time.
+        ///     to use with the `OPA.Engine` when bundles are prepared.
         public init(
             config: OPA.Config,
-            queries: [String]? = nil,
             instanceID: String = UUID().uuidString,
             headers: [String: String]? = nil,
             httpClientConfig: HTTPClientConfigSource? = nil,
@@ -228,6 +216,9 @@ extension OPA {
             self.httpClientConfig = httpClientConfig
             self.bundleLoaders = bundleLoaders
             self.logger = logger ?? Logger(label: "swift-opa.runtime:\(instanceID)")
+            let (activations, activationWakeups) = AsyncStream.makeStream(
+                of: CheckedContinuation<Void, Never>?.self)
+            self.activationWakeups = activationWakeups
             self.httpClientCache = OPA.HTTPClientCache(
                 logger: self.logger)
             self.loaderFactory = OPA.BundleLoaderFactory(
@@ -260,15 +251,24 @@ extension OPA {
                 resolvedProvider = nil
             }
 
-            let initialQueries = Set(queries ?? [])
             self.state = Mutex(
                 State(
                     activeConfig: config,
                     latestConfig: nil,
-                    configGeneration: 0,
-                    configProvider: resolvedProvider,
-                    queries: initialQueries,
-                    queryGeneration: initialQueries.isEmpty ? 0 : 1))
+                    configProvider: resolvedProvider))
+
+            // One task runs every activation, so they never overlap. It holds the
+            // Runtime only during a pass, so it ends once the Runtime is released.
+            Task { [weak self] in
+                for await waiter in activations {
+                    await self?.runActivation()
+                    waiter?.resume()
+                }
+            }
+        }
+
+        deinit {
+            activationWakeups.finish()
         }
     }
 }
@@ -276,205 +276,55 @@ extension OPA {
 // MARK: - Query & Decision
 
 extension OPA.Runtime {
-    /// Adds a query that will automatically be prepared for later evaluation.
-    public func addQuery(_ query: String) {
-        state.withLock { state in
-            if state.queries.insert(query).inserted {
-                state.queryGeneration &+= 1
-            }
-        }
-    }
+    /// Does nothing, since every entrypoint is prepared when its bundles activate.
+    @available(
+        *, deprecated,
+        message: "Every entrypoint is prepared when its bundles activate, so queries need no registering."
+    )
+    public func addQuery(_ query: String) {}
 
-    /// Adds a list of queries from a sequence that will automatically be prepared for later evaluation.
-    public func addQueries<S>(_ queries: S) where String == S.Element, S: Sequence {
-        state.withLock { state in
-            if !state.queries.isSuperset(of: queries) {
-                state.queries.formUnion(queries)
-                state.queryGeneration &+= 1
-            }
-        }
-    }
+    /// Does nothing, since every entrypoint is prepared when its bundles activate.
+    @available(
+        *, deprecated,
+        message: "Every entrypoint is prepared when its bundles activate, so queries need no registering."
+    )
+    public func addQueries<S>(_ queries: S) where String == S.Element, S: Sequence {}
 
-    /// Removes a query that will automatically be prepared for later evaluation.
-    public func removeQuery(_ query: String) {
-        state.withLock { state in
-            if state.queries.remove(query) != nil {
-                state.preparedQueries.removeValue(forKey: query)
-                state.queryGeneration &+= 1
-            }
-        }
-    }
+    /// Does nothing, since every entrypoint is prepared when its bundles activate.
+    @available(
+        *, deprecated,
+        message: "Every entrypoint is prepared when its bundles activate, so queries need no registering."
+    )
+    public func removeQuery(_ query: String) {}
 
-    /// Removes a list of queries from the set the Runtime maintains.
-    public func removeQueries<S>(_ queries: S) where String == S.Element, S: Sequence {
-        state.withLock { state in
-            let queryCount = state.queries.count
-            state.queries.subtract(queries)
-            for query in queries {
-                state.preparedQueries.removeValue(forKey: query)
-            }
-            if state.queries.count < queryCount {
-                state.queryGeneration &+= 1
-            }
-        }
-    }
-
-    /// Action computed under the lock describing what `prepare()`
-    /// should do off-lock.
-    private enum PrepareAction {
-        case upToDate
-        /// Prepare only the listed queries and merge into existing cache.
-        case partial(queriesToPrepare: Set<String>, queryGen: UInt64)
-        /// Rebuild the entire prepared-query cache.
-        case full(queriesToPrepare: Set<String>, bundleGen: UInt64, queryGen: UInt64)
-    }
-
-    /// Prepares queries for later evaluation. Intended for use only
-    /// within the Runtime to ensure a set of prepared queries is available.
-    ///
-    /// Concurrency notes:
-    ///  - All long-running work (engine setup, query preparation) runs
-    ///    *without* the lock held.
-    ///  - Generations are snapshotted before going off-lock so that on
-    ///    commit we can detect that newer writes have invalidated our
-    ///    work; in that case we still publish prepared queries (they are
-    ///    not wrong, just possibly stale) but record the snapshot
-    ///    generations so subsequent callers re-prepare.
-    private func prepare(adhocQueries: [String]) async throws -> [String: OPA.Engine.PreparedQuery] {
-        // Decide what work to do under the lock, and snapshot the bundle
-        // set + generations consistently with that decision.
-        let bundleSnapshot: [String: OPA.Bundle]
-        let action: PrepareAction
-        (bundleSnapshot, action) = state.withLock { state -> ([String: OPA.Bundle], PrepareAction) in
-            // Ensure any new ad-hoc queries are tracked.
-            let adhocSet = Set(adhocQueries)
-            if !adhocSet.isSubset(of: state.queries) {
-                state.queries.formUnion(adhocSet)
-                state.queryGeneration &+= 1
-            }
-
-            // Snapshot the active bundle set + generation consistently.
-            let bundles = state.bundleStore.bundles
-            let bundleGen = state.bundleStore.generation
-
-            let sameBundleGen = bundleGen == state.preparedBundleGeneration
-            let sameQueryGen = state.queryGeneration == state.preparedQueryGeneration
-            let action: PrepareAction
-            switch (sameBundleGen, sameQueryGen) {
-            case (true, true):
-                action = .upToDate
-            case (true, false):
-                let unprepared = state.queries.subtracting(state.preparedQueries.keys)
-                if unprepared.isEmpty {
-                    action = .upToDate
-                } else {
-                    action = .partial(queriesToPrepare: unprepared, queryGen: state.queryGeneration)
-                }
-            default:
-                action = .full(
-                    queriesToPrepare: state.queries,
-                    bundleGen: bundleGen,
-                    queryGen: state.queryGeneration)
-            }
-            return (bundles, action)
-        }
-
-        switch action {
-        case .upToDate:
-            // Nothing to do; return whatever's currently published.
-            return state.withLock { $0.preparedQueries }
-
-        case .partial(let queriesToPrepare, let queryGen):
-            let pq = try await Self.prepareQueries(
-                bundles: bundleSnapshot,
-                queries: queriesToPrepare,
-                customBuiltins: customBuiltins)
-            return state.withLock { state in
-                state.preparedQueries.merge(pq, uniquingKeysWith: { (_, new) in new })
-                // Only mark "caught up" to the generation we snapshotted.
-                if state.preparedQueryGeneration < queryGen {
-                    state.preparedQueryGeneration = queryGen
-                }
-                return state.preparedQueries
-            }
-
-        case .full(let queriesToPrepare, let bundleGen, let queryGen):
-            let pq = try await Self.prepareQueries(
-                bundles: bundleSnapshot,
-                queries: queriesToPrepare,
-                customBuiltins: customBuiltins)
-            return state.withLock { state in
-                state.preparedQueries = pq
-                // Only mark "caught up" to the generations we snapshotted.
-                // If a newer generation arrived mid-prepare, the next
-                // caller will see the mismatch and re-prepare.
-                if state.preparedBundleGeneration < bundleGen {
-                    state.preparedBundleGeneration = bundleGen
-                }
-                if state.preparedQueryGeneration < queryGen {
-                    state.preparedQueryGeneration = queryGen
-                }
-                return state.preparedQueries
-            }
-        }
-    }
-
-    /// Prepares all queries against the given set of bundles.
-    /// Runs without any lock held.
-    private static func prepareQueries(
-        bundles: [String: OPA.Bundle],
-        queries: Set<String>,
-        customBuiltins: [String: Rego.BuiltinImpl] = [:]
-    ) async throws -> [String: OPA.Engine.PreparedQuery] {
-        var engine = OPA.Engine(bundles: bundles, capabilities: nil, customBuiltins: customBuiltins)
-        var pq: [String: OPA.Engine.PreparedQuery] = Dictionary(minimumCapacity: queries.count)
-        for query in queries {
-            pq[query] = try await engine.prepareForEvaluation(query: query)
-        }
-        return pq
-    }
-
-    /// Synchronous fast-path read. Returns nil if the prepared-query
-    /// cache is stale relative to the current bundle/query generations.
-    private func cachedPreparedQuery(for query: String) -> OPA.Engine.PreparedQuery? {
-        return state.withLock { state in
-            guard state.bundleStore.generation == state.preparedBundleGeneration,
-                state.queryGeneration == state.preparedQueryGeneration
-            else { return nil }
-            return state.preparedQueries[query]
-        }
-    }
+    /// Does nothing, since every entrypoint is prepared when its bundles activate.
+    @available(
+        *, deprecated,
+        message: "Every entrypoint is prepared when its bundles activate, so queries need no registering."
+    )
+    public func removeQueries<S>(_ queries: S) where String == S.Element, S: Sequence {}
 
     /// `decision` generates a policy decision from a query, using
     /// a provided input value.
     ///
-    /// Note: Once a query has been added with `addQuery`, or by calling
-    /// `decision`, it will automatically be prepared and cached as
-    /// bundles are updated, unless removed by a call to `removeQuery`.
+    /// The query is evaluated against the active bundle set, which is
+    /// prepared once when it activates.
+    ///
+    /// - Throws: ``RuntimeError`` with code ``RuntimeError/Code/bundleUnpreparedError``
+    ///   when no bundle set is active yet, or a `RegoError` when the query is not
+    ///   served by the active bundles (`unknownQuery`), is not a `data` query
+    ///   (`unsupportedQuery`), or fails to evaluate.
     public func decision(
         _ query: String,
         input: AST.RegoValue,
         decisionID: String = UUID().uuidString
     ) async throws -> OPA.DecisionResult {
-        // Fast path: locks are taken only briefly to read cached state,
-        // then the prepared query is evaluated without any lock held.
-        if let pq = self.cachedPreparedQuery(for: query) {
-            let result = try await pq.evaluate(input: input)
-            self.logger.info("decision: \(decisionID), result: \(result)")
-            return OPA.DecisionResult(id: decisionID, result: result)
+        guard let policySet = bundleStore.withLock({ $0.enforced.policySet }) else {
+            self.logger.debug("decision: \(decisionID), error: No bundles are active yet.")
+            throw RuntimeError(code: .bundleUnpreparedError, message: "No bundles are active yet.")
         }
-
-        // Slow path: prepare (off-lock), then evaluate.
-        let pqs = try await self.prepare(adhocQueries: [query])
-        guard let pq = pqs[query] else {
-            self.logger.error(
-                "decision: \(decisionID), error: Could not find prepared query for entrypoint \(query)")
-            throw RuntimeError(
-                code: .bundleUnpreparedError,
-                message: "Could not find prepared query for entrypoint \(query)")
-        }
-        let result = try await pq.evaluate(input: input)
-        self.logger.debug("decision: \(decisionID), result: \(result)")
+        let result = try await policySet.query(query).evaluate(input: input)
+        self.logger.info("decision: \(decisionID), result: \(result)")
         return OPA.DecisionResult(id: decisionID, result: result)
     }
 }
@@ -552,13 +402,10 @@ extension OPA.Runtime {
             // Bundle manager: reconciles bundle loaders against each config,
             // starting/stopping only the delta so persistent loaders keep their
             // ETag + last-known-good bundle across config changes.
-            let bundleSink: OPA.BundleUpdateSink = { name, update in
-                self.applyBundleUpdate(name: name, update: update)
-            }
             let manager = OPA.BundleManager(
                 factory: self.loaderFactory,
                 httpClientCache: self.httpClientCache,
-                sink: bundleSink,
+                sink: { name, update in self.applyBundleUpdate(name: name, update: update) },
                 onRemoved: { names in self.pruneBundles(names) },
                 logger: self.logger)
             group.addTask {
@@ -602,7 +449,6 @@ extension OPA.Runtime {
             case (_, .success(let new)):
                 self.logger.debug("Config updated.")
                 state.activeConfig = new
-                state.configGeneration &+= 1
                 state.latestConfig = result
                 return true
             default:
@@ -639,38 +485,60 @@ extension OPA.Runtime {
             logger: logger)
         return try factory.makeLoader(name: name, config: config)
     }
+}
 
-    /// Applies a single bundle poll outcome to the bundle store.
-    ///
-    /// Called from bundle polling loops after an off-lock fetch completes.
-    private func applyBundleUpdate(name: String, update: OPA.BundleUpdate) {
+// MARK: - Bundle Activation
+
+extension OPA.Runtime {
+    /// Records a bundle poll outcome, and wakes the activation task when a new
+    /// bundle awaits it.
+    func applyBundleUpdate(name: String, update: OPA.BundleUpdate) {
         let now = Date()
-        let activated = state.withLock { state in
-            state.bundleStore.update(name: name, update, now: now)
+        let (changed, isEnforced) = bundleStore.withLock { store in
+            let changed = store.update(name: name, update, now: now)
+            return (changed, store.latest[name]?.version == store.enforced.bundles[name]?.version)
         }
         switch update {
+        case .downloaded where changed && isEnforced:
+            logger.debug("Bundle \(name) downloaded its enforced version again, nothing to activate.")
         case .downloaded:
-            self.logger.debug(
-                activated ? "Activated new bundle \(name)." : "Bundle \(name) re-downloaded, unchanged.")
+            logger.debug(
+                changed ? "Bundle \(name) downloaded, awaiting activation." : "Bundle \(name) re-downloaded, unchanged."
+            )
         case .notModified:
-            self.logger.debug("Bundle \(name) not modified.")
+            logger.debug("Bundle \(name) not modified.")
         case .failed(let error):
-            self.logger.debug(
-                "Bundle \(name) poll failed: \(error). Keeping last-known-good bundle, if any.")
+            logger.debug("Bundle \(name) poll failed: \(error). Keeping last-known-good bundle, if any.")
+        }
+        if changed {
+            activationWakeups.yield(nil)
         }
     }
 
-    /// Removes the named bundles from the store when a bundle entry is dropped
-    /// from the config, so its last-known state does not linger. Bumps the store
-    /// generation only when a live entry was actually removed.
-    private func pruneBundles(_ names: Set<String>) {
-        let removed = state.withLock { state in
-            state.bundleStore.remove(names)
+    /// Forgets the named bundles when their entries are dropped from the
+    /// config, and wakes the activation task to enforce the rest. Returns `true`
+    /// when a downloaded bundle was dropped.
+    @discardableResult
+    func pruneBundles(_ names: Set<String>) -> Bool {
+        let changed = bundleStore.withLock { $0.remove(names) }
+        if changed {
+            logger.debug("Pruned removed bundle(s): \(names.sorted().joined(separator: ", ")).")
+            activationWakeups.yield(nil)
         }
-        if removed {
-            self.logger.debug(
-                "Pruned removed bundle(s): \(names.sorted().joined(separator: ", ")).")
-        }
+        return changed
+    }
+
+    /// Wakes the activation task, and waits until it has handled every change made so far.
+    func activateLatest() async {
+        await withCheckedContinuation { activationWakeups.yield($0) }
+    }
+
+    private func runActivation() async {
+        let customBuiltins = self.customBuiltins
+        await OPA.BundleStore.activateLatest(
+            in: bundleStore,
+            prepare: { try await OPA.BundleStore.prepare($0, customBuiltins: customBuiltins) },
+            logger: logger)
     }
 }
 
@@ -699,7 +567,7 @@ extension OPA.Runtime {
     /// Initializes a Runtime with separate async-only and synchronous builtin dictionaries,
     /// mirroring the typed parameter style used by ``OPA/Engine``.
     ///
-    /// Prefer the ``init(config:queries:instanceID:headers:httpClientConfig:bundleLoaders:configProvider:customBuiltins:logger:)``
+    /// Prefer the ``init(config:instanceID:headers:httpClientConfig:bundleLoaders:configProvider:customBuiltins:logger:)``
     /// overload that accepts ``Rego/BuiltinImpl`` values when possible — it carries sync/async
     /// intent in the type and avoids an extra merge step. Use this overload when you already hold
     /// typed dictionaries and don't want to convert them manually.
@@ -709,7 +577,6 @@ extension OPA.Runtime {
     ///   - customSyncBuiltins: Synchronous builtins. Available on both the async and sync VM paths.
     public convenience init(
         config: OPA.Config,
-        queries: [String]? = nil,
         instanceID: String = UUID().uuidString,
         headers: [String: String]? = nil,
         httpClientConfig: OPA.HTTPClientConfigSource? = nil,
@@ -728,13 +595,68 @@ extension OPA.Runtime {
         for (name, f) in customSyncBuiltins { combined[name] = .sync(f) }
         try self.init(
             config: config,
-            queries: queries,
             instanceID: instanceID,
             headers: headers,
             httpClientConfig: httpClientConfig,
             bundleLoaders: bundleLoaders,
             configProvider: configProvider,
             customBuiltins: combined,
+            logger: logger)
+    }
+
+    /// Ignores `queries`, since every entrypoint is prepared when its bundles activate.
+    @available(*, deprecated, message: "Entrypoints are prepared when bundles activate. Drop the queries argument.")
+    public convenience init(
+        config: OPA.Config,
+        queries: [String]?,
+        instanceID: String = UUID().uuidString,
+        headers: [String: String]? = nil,
+        httpClientConfig: OPA.HTTPClientConfigSource? = nil,
+        bundleLoaders: [OPA.BundleLoader.Type] = [
+            OPA.DiskBasedBundleLoader.self,
+            OPA.RESTClientBundleLoader.self,
+        ],
+        configProvider: (any OPA.ConfigProvider)? = nil,
+        customBuiltins: [String: Rego.BuiltinImpl] = [:],
+        logger: Logger? = nil
+    ) throws {
+        try self.init(
+            config: config,
+            instanceID: instanceID,
+            headers: headers,
+            httpClientConfig: httpClientConfig,
+            bundleLoaders: bundleLoaders,
+            configProvider: configProvider,
+            customBuiltins: customBuiltins,
+            logger: logger)
+    }
+
+    /// Ignores `queries`, since every entrypoint is prepared when its bundles activate.
+    @available(*, deprecated, message: "Entrypoints are prepared when bundles activate. Drop the queries argument.")
+    public convenience init(
+        config: OPA.Config,
+        queries: [String]?,
+        instanceID: String = UUID().uuidString,
+        headers: [String: String]? = nil,
+        httpClientConfig: OPA.HTTPClientConfigSource? = nil,
+        bundleLoaders: [OPA.BundleLoader.Type] = [
+            OPA.DiskBasedBundleLoader.self,
+            OPA.RESTClientBundleLoader.self,
+        ],
+        configProvider: (any OPA.ConfigProvider)? = nil,
+        customAsyncBuiltins: [String: Rego.AsyncBuiltin] = [:],
+        customSyncBuiltins: [String: Rego.SyncBuiltin] = [:],
+        logger: Logger? = nil
+    ) throws {
+        try self.init(
+            config: config,
+            instanceID: instanceID,
+            headers: headers,
+            httpClientConfig: httpClientConfig,
+            bundleLoaders: bundleLoaders,
+            configProvider: configProvider,
+            customAsyncBuiltins: customAsyncBuiltins,
+            customSyncBuiltins: customSyncBuiltins,
             logger: logger)
     }
 }

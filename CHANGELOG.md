@@ -5,6 +5,27 @@ project adheres to [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
 
+This release updates the library to use `swift-opa`'s 0.0.12 `PreparedPolicySet` type, greatly simplifying how bundles are activated and how decisions are created.
+Bundles now follow OPA's "keep the last good bundles" behavior: a downloaded bundle only becomes active once it prepares successfully alongside the other active bundles.
+
+### Breaking Changes
+
+ - Bundles only become active once the full bundle set prepares. A bundle that fails to prepare (an invalid plan, a root conflict with another bundle, a missing builtin) leaves the previously active bundles in place. Its bundle status will report an error (using the new `RuntimeError.Code.bundleActivationError` code) until a new version arrives, or for a bundle roots conflict, until the conflict is cleared.
+ - A bundle set with no IR plans (no policy bundles, or only data bundles) is not active. Data bundles wait for a bundle with IR plans before activating. An update that would leave the active bundle set with no IR plans (for example, a policy bundle built without plans) is rejected, and the previous bundles stay active.
+ - `decision()` throws `RuntimeError(code: .bundleUnpreparedError)` when no bundle set is active yet. It used to throw upstream's `RegoError(code: .noPlansFoundError)`.
+ - Discovery always evaluates `data.<decision>`, like OPA. A `discovery.decision` that starts with `data` is no longer special, so `data/x` now queries `data.data.x`.
+
+### Deprecations
+
+The query registration API is deprecated, and the following methods are now no-ops: `addQuery`, `addQueries`, `removeQuery`, `removeQueries`, `queries`, and the `queries:` argument of the `Runtime` initializers.
+Queries no longer need registering, since every entrypoint is prepared once when a Runtime's bundles activate. These will be removed in a future release.
+
+### Miscellaneous
+
+ - Runtime: Decisions evaluate against one prepared policy set, instead of compiling the full bundle set once per registered query.
+ - Runtime: A bundle update that only changes data reuses the compiled policies.
+ - Runtime: Discovery compiles its bundle once per download, and re-evaluates it without recompiling on a 304 Not Modified.
+
 ## 0.0.5
 
 This release fixes a number of bugs around bundle state management (#68, #69), and introduces a breaking change to the `BundleLoader` protocol.

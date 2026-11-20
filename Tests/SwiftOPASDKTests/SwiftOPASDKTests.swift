@@ -11,9 +11,23 @@ extension OPA {
     struct CannedBundleLoader: OPA.BundleLoader {
         init(config: OPA.Config, bundleResourceName: String, logger: Logger?) throws {}
 
+        /// Plan `test/allow`, which returns an empty object.
+        static let plan = #"""
+            {"static":{"strings":[{"value":"result"}],"files":[{"value":"test.rego"}]},
+            "plans":{"plans":[{"name":"test/allow","blocks":[{"stmts":[
+            {"type":"MakeObjectStmt","stmt":{"target":2,"file":0,"col":0,"row":0}},
+            {"type":"ResultSetAddStmt","stmt":{"value":2,"file":0,"col":0,"row":0}}]}]}]},
+            "funcs":{"funcs":[]}}
+            """#
+
         func load() async -> OPA.BundleUpdate {
             do {
-                return .downloaded(try OPA.Bundle(), etag: nil, size: nil)
+                let bundle = try OPA.Bundle(
+                    manifest: OPA.Manifest(revision: "canned", roots: ["test"]),
+                    planFiles: [Rego.BundleFile(url: URL(string: "/plan.json")!, data: Data(Self.plan.utf8))],
+                    regoFiles: [],
+                    data: .object([:]))
+                return .downloaded(bundle, etag: nil, size: nil)
             } catch {
                 return .failed(error)
             }
@@ -69,6 +83,8 @@ struct SwiftOPASDKPublicSurfaceTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(loaded, "the injected mock loader's bundle should become active")
+        let decision = try await runtime.decision("data.test.allow", input: .object([:]))
+        #expect(decision.result.count == 1)
 
         // Manual cache-control API is reachable too.
         runtime.evictAllCachedHTTPClients()
