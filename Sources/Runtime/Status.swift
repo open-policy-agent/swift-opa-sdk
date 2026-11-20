@@ -37,7 +37,7 @@ extension OPA {
         public var lastSuccessfulDownload: Date?
         /// Timestamp of the last successful activation (a new bundle took effect).
         public var lastSuccessfulActivation: Date?
-        /// Error code, present only when the most recent poll failed.
+        /// Error code, present when the most recent poll failed or the latest downloaded bundle failed to activate.
         public var code: String?
         /// Human-readable error message, present only on failure.
         public var message: String?

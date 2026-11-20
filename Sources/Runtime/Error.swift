@@ -30,6 +30,7 @@ public struct RuntimeError: RuntimeFailure {
             case internalError
 
             // Bundle errors
+            case bundleActivationError
             case bundleInitializationError
             case bundleLoadError
             case bundleTransportError
@@ -49,6 +50,9 @@ public struct RuntimeError: RuntimeFailure {
         }
 
         // Bundle-related codes
+        /// A downloaded bundle failed to prepare with the other bundles, so it
+        /// is not active.
+        public static let bundleActivationError = Code(.bundleActivationError)
         public static let bundleInitializationError = Code(.bundleInitializationError)
         public static let bundleLoadError = Code(.bundleLoadError)
         /// A bundle fetch that could not complete or be read (network, DNS, TLS,
@@ -85,6 +89,7 @@ extension RuntimeError.Code: CustomStringConvertible {
     public var description: String {
         switch self.internalCode {
         case .internalError: return "internalError"
+        case .bundleActivationError: return "bundleActivationError"
         case .bundleInitializationError: return "bundleInitializationError"
         case .bundleLoadError: return "bundleLoadError"
         case .bundleTransportError: return "bundleTransportError"

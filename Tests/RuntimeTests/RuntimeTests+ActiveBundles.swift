@@ -54,10 +54,13 @@ struct RuntimeActiveBundlesTests {
                 server.state.bundleData = try makeBundleData()
                 server.state.etag = "\"ab-v2\""
 
-                // Wait until the runtime activates the new content.
+                // Wait until the runtime activates the new content. The ETag
+                // updates on download, slightly before activation.
                 let deadline = ContinuousClock.now + .seconds(6)
                 while ContinuousClock.now < deadline {
-                    if rt.activeBundleMetadata()["test"]?.etag == "\"ab-v2\"" { break }
+                    if rt.activeBundleMetadata()["test"]?.etag == "\"ab-v2\"", rt.bundles["test"] != firstBundle {
+                        break
+                    }
                     try await Task.sleep(for: .milliseconds(100))
                 }
 

@@ -362,7 +362,7 @@ func startDiscoveryRuntime(
     // Register bundle endpoints.
     var paths: [String: PathState] = [:]
     for b in bundles {
-        let data = try b.tarball ?? OPA.Bundle.encodeToTarball(bundle: makeExampleBundle())
+        let data = try b.tarball ?? OPA.Bundle.encodeToTarball(bundle: makeExampleBundle(package: b.name))
         paths["/bundles/\(b.name)"] = PathState(
             data: data, etag: b.etag, contentType: "application/gzip"
         )
@@ -453,8 +453,10 @@ func waitForCondition(
 func waitForBundleCount(
     _ runtime: OPA.Runtime, atLeast n: Int, timeout: Duration = .seconds(15)
 ) async throws {
+    // A downloaded bundle shows a status before it activates, so count bundles that are
+    // enforced or have an error.
     try await waitForCondition("bundle count >= \(n)", timeout: timeout) {
-        runtime.activeBundles().count >= n
+        runtime.activeBundles().values.filter { $0.bundle != nil || $0.metadata.code != nil }.count >= n
     }
 }
 

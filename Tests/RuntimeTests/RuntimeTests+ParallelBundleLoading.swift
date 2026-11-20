@@ -138,7 +138,8 @@ struct ParallelBundleLoadingTests {
         defer { runTask.cancel() }
 
         let totalExpected = tc.expectedSuccessNames.count + tc.expectedFailureNames.count
-        try await waitForBundles(runtime: rt, expectedCount: totalExpected)
+        try await waitForBundles(
+            runtime: rt, expectedCount: totalExpected, expectedActive: tc.expectedSuccessNames.count)
 
         try await assertBundleResults(
             runtime: rt,
@@ -149,16 +150,18 @@ struct ParallelBundleLoadingTests {
 
     // MARK: - Helpers
 
-    /// Poll the runtime's bundle storage until it reaches the expected count or times out.
+    /// Poll the runtime until it has a status for `expectedCount` bundles and
+    /// `expectedActive` of them are active, or times out. Downloads show a status
+    /// before the activator enforces them, so both counts are needed.
     private func waitForBundles(
         runtime: OPA.Runtime,
         expectedCount: Int,
+        expectedActive: Int,
         timeout: Duration = .seconds(10)
     ) async throws {
         let deadline = ContinuousClock.now + timeout
         while ContinuousClock.now < deadline {
-            let count = runtime.activeBundles().count
-            if count >= expectedCount { return }
+            if runtime.activeBundles().count >= expectedCount, runtime.bundles.count >= expectedActive { return }
             try await Task.sleep(for: .milliseconds(100))
         }
     }
@@ -180,13 +183,13 @@ struct ParallelBundleLoadingTests {
         for entry in entries {
             switch entry.source {
             case .validDiskTarball:
-                let bundle = try makeExampleBundle()
+                let bundle = try makeExampleBundle(package: entry.name)
                 let path = tempDir.appendingPathComponent("\(entry.name).tar.gz")
                 try OPA.Bundle.encodeToTarball(bundle: bundle).write(to: path)
                 result.configBundles.append((entry.name, #"{"resource": "\#(path.absoluteString)"}"#))
 
             case .validDiskDirectory:
-                let bundle = try makeExampleBundle()
+                let bundle = try makeExampleBundle(package: entry.name)
                 let dirPath = tempDir.appendingPathComponent(entry.name)
                 try OPA.Bundle.encodeToDirectory(bundle: bundle, targetURL: dirPath)
                 result.configBundles.append((entry.name, #"{"resource": "\#(dirPath.absoluteString)"}"#))
@@ -197,7 +200,7 @@ struct ParallelBundleLoadingTests {
 
             case .validHTTP(let path):
                 result.needsHTTP = true
-                let bundle = try makeExampleBundle()
+                let bundle = try makeExampleBundle(package: entry.name)
                 let data = try OPA.Bundle.encodeToTarball(bundle: bundle)
                 result.httpFiles[path] = data
                 result.configBundles.append((entry.name, #"{"service": "svc", "resource": "\#(path)"}"#))

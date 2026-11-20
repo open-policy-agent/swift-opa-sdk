@@ -26,7 +26,10 @@ public func makeTempDir() throws -> URL {
     return tempDir
 }
 
+/// A bundle with plan `<package>/hello` (value 1) under root `<package>`. Give
+/// each bundle in one Runtime its own `package`, since roots and plans can't overlap.
 public func makeExampleBundle(
+    package: String = "foo",
     manifest: OPA.Manifest? = nil,
     planFiles: [BundleFile]? = nil,
     regoFiles: [BundleFile]? = nil,
@@ -34,7 +37,7 @@ public func makeExampleBundle(
 ) throws -> OPA.Bundle {
     TestLogging.ensureBootstrapped()
     let id = UUID().uuidString
-    let manifest = manifest ?? OPA.Manifest(revision: UUID().uuidString, roots: ["/\(id)", "foo"])
+    let manifest = manifest ?? OPA.Manifest(revision: UUID().uuidString, roots: ["/\(id)", package])
     let planFiles =
         planFiles ?? [
             Rego.BundleFile(
@@ -50,14 +53,14 @@ public func makeExampleBundle(
                     {"type":"ResultSetAddStmt","stmt":{"value":4,"file":0,"col":0,"row":0}}]}]}]},
                     "funcs":{"funcs":[{"name":"g0.data.foo.hello","params":[0,1],"return":2,"blocks":[{"stmts":[{"type":"ResetLocalStmt","stmt":{"target":3,"file":0,"col":1,"row":3}},{"type":"MakeNumberRefStmt","stmt":{"Index":1,"target":4,"file":0,"col":1,"row":3}},{"type":"AssignVarOnceStmt","stmt":{"source":{"type":"local","value":4},"target":3,"file":0,"col":1,"row":3}}]},{"stmts":[{"type":"IsDefinedStmt","stmt":{"source":3,"file":0,"col":1,"row":3}},{"type":"AssignVarOnceStmt","stmt":{"source":{"type":"local","value":3},"target":2,"file":0,"col":1,"row":3}}]},{"stmts":[{"type":"ReturnLocalStmt","stmt":{"source":2,"file":0,"col":1,"row":3}}]}],"path":["g0","foo","hello"]}]}
                     }
-                    """#.data(using: .utf8)!
+                    """#.replacingOccurrences(of: "foo", with: package).data(using: .utf8)!
             )
         ]
     let regoFiles =
         regoFiles ?? [
             Rego.BundleFile(
-                url: URL(string: "/\(id)/foo/bar.rego")!,
-                data: "package foo\n\nhello=1".data(using: .utf8)!
+                url: URL(string: "/\(id)/\(package)/bar.rego")!,
+                data: "package \(package)\n\nhello=1".data(using: .utf8)!
             )
         ]
     let data =
@@ -70,6 +73,36 @@ public func makeExampleBundle(
             ]
         ]
     return try OPA.Bundle(manifest: manifest, planFiles: planFiles, regoFiles: regoFiles, data: data)
+}
+
+/// A plan-less bundle with `{"x": <x>}` at `root`. It can't activate without a plan bundle.
+public func makeDataOnlyBundle(root: String = "d", x: AST.RegoValue = 1) throws -> OPA.Bundle {
+    try makeExampleBundle(
+        manifest: OPA.Manifest(revision: "data-1", roots: [root]), planFiles: [], regoFiles: [],
+        data: [root: ["x": x]])
+}
+
+/// A plan-less bundle under root `d` whose data sits outside its roots, so it fails to activate.
+public func makeBadDataBundle() throws -> OPA.Bundle {
+    try makeExampleBundle(
+        manifest: OPA.Manifest(revision: "bad", roots: ["d"]), planFiles: [], regoFiles: [], data: ["elsewhere": 1])
+}
+
+/// A bundle under root `package` whose plan file holds no plans.
+public func makeEmptyPlanBundle(package: String) throws -> OPA.Bundle {
+    let plan = Data(#"{"static":{"strings":[],"files":[]},"plans":{"plans":[]},"funcs":{"funcs":[]}}"#.utf8)
+    return try makeExampleBundle(
+        manifest: OPA.Manifest(revision: "empty", roots: [package]),
+        planFiles: [Rego.BundleFile(url: URL(string: "/plan.json")!, data: plan)], regoFiles: [], data: [:])
+}
+
+/// A bundle under root `package` whose plan file doesn't decode, so it fails to activate.
+public func makeBrokenBundle(package: String = "foo") throws -> OPA.Bundle {
+    try makeExampleBundle(
+        package: package,
+        manifest: OPA.Manifest(revision: "broken", roots: [package]),
+        planFiles: [Rego.BundleFile(url: URL(string: "/plan.json")!, data: Data("{not json".utf8))],
+        regoFiles: [], data: [:])
 }
 
 /// Polls until the named bundle reaches an observable poll outcome and
