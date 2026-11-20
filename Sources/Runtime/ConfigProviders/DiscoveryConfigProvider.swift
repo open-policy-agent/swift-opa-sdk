@@ -2,7 +2,6 @@ import AST
 import AsyncHTTPClient
 import Config
 import Foundation
-import IR
 import Logging
 import Rego
 
@@ -45,21 +44,17 @@ extension OPA {
         /// Logger instance to use for log messages.
         private var logger: Logger
 
-        /// The last discovery bundle successfully downloaded. Cached so a
-        /// `.notModified` (HTTP 304) poll can re-evaluate the unchanged bundle.
-        /// This will cause reoccurring evaluation failures, instead of caching
-        /// the last successful config. We assume that users will cache the
-        /// last-known good config themselves. `nil` until the first successful
-        /// download.
-        private var lastBundle: OPA.Bundle?
+        /// The last downloaded discovery bundle and the result of preparing it.
+        /// Cached so a `.notModified` (HTTP 304) poll or an identical re-download
+        /// re-evaluates the bundle without recompiling it. Failures recur on every
+        /// poll, instead of caching the last successful config. We assume that
+        /// users will cache the last-known good config themselves. `nil` until the
+        /// first successful download.
+        private var last: (bundle: OPA.Bundle, prepared: Result<OPA.Engine.PreparedQuery, any Swift.Error>)?
 
         /// Query string derived from `discoveryConfig.decision` and used to
         /// evaluate the discovery bundle (`data` / `data.<dot.path>`).
         private let discoveryQuery: String
-
-        /// Slash-form entrypoint derived from ``discoveryQuery``. A bundle
-        /// that ships a plan must have a plan with this name.
-        private let discoveryEntrypoint: String
 
         /// Pre-rendered plan.json ready to slot into ``Rego/BundleFile`` when
         /// a discovery bundle ships with no plan. Generated once at init via
@@ -106,14 +101,11 @@ extension OPA {
             self.bootConfig = bootConfig
             self.discoveryConfig = discoveryConfig
 
-            // Derive the discovery query and slash-form entrypoint once, at
-            // init time, so every subsequent `load()` uses the same values.
-            // If the boot config changes, the Runtime replaces this provider
-            // with a fresh instance.
+            // Derive the discovery query once, at init time, so every
+            // subsequent `load()` uses the same value. If the boot config
+            // changes, the Runtime replaces this provider with a fresh instance.
             let query = Self.discoveryQuery(forDecision: discoveryConfig.decision)
-            let entrypoint = try queryToEntryPoint(query)
             self.discoveryQuery = query
-            self.discoveryEntrypoint = entrypoint
 
             // Pre-render a fallback plan.json so we can inject it into any
             // data-only discovery bundle without redoing the work per-load.
@@ -135,7 +127,6 @@ extension OPA {
                 logger: resolvedLogger)
             self.loader = try factory.makeDiscoveryLoader(config: bootConfig)
             self.logger = resolvedLogger
-            self.lastBundle = nil
         }
 
         // MARK: - ConfigProvider
@@ -150,12 +141,21 @@ extension OPA {
         public mutating func load() async -> Result<OPA.Config, any Swift.Error> {
             switch await self.loader.load() {
             case .downloaded(let bundle, _, _):
-                self.lastBundle = bundle
-                return await evaluateToConfig(bundle)
+                if let last, last.bundle == bundle {
+                    return await evaluateToConfig(last.prepared)
+                }
+                let prepared: Result<OPA.Engine.PreparedQuery, any Swift.Error>
+                do {
+                    prepared = .success(try await prepareDiscoveryQuery(for: bundle))
+                } catch {
+                    prepared = .failure(error)
+                }
+                self.last = (bundle, prepared)
+                return await evaluateToConfig(prepared)
             case .notModified:
                 // The discovery bundle is unchanged. We re-evaluate the cached
-                // bundle if one exists, and return the result.
-                guard let bundle = self.lastBundle else {
+                // query if one exists, and return the result.
+                guard let prepared = self.last?.prepared else {
                     return .failure(
                         RuntimeError(
                             code: .bundleLoadError,
@@ -163,21 +163,20 @@ extension OPA {
                                 "Discovery source returned 304 Not Modified, but no bundle was previously downloaded."
                         ))
                 }
-                return await evaluateToConfig(bundle)
+                return await evaluateToConfig(prepared)
             case .failed(let error):
                 return .failure(error)
             }
         }
 
-        /// Evaluates a discovery bundle into a merged config, returning any
+        /// Evaluates a prepared discovery query into a merged config, returning any
         /// preparation, evaluation, or merge error as a `.failure`.
-        private func evaluateToConfig(_ bundle: OPA.Bundle) async -> Result<OPA.Config, any Swift.Error> {
+        private func evaluateToConfig(
+            _ prepared: Result<OPA.Engine.PreparedQuery, any Swift.Error>
+        ) async -> Result<OPA.Config, any Swift.Error> {
             do {
-                let preparedBundle = try prepareBundleForEvaluation(bundle)
-                let discoveredConfig = try await Self.evaluateDiscoveryBundle(
-                    bundle: preparedBundle,
-                    query: discoveryQuery
-                )
+                let preparedQuery = try prepared.get()
+                let discoveredConfig = try await Self.evaluateDiscoveryQuery(preparedQuery)
                 let mergedConfig = try Self.mergeConfigs(
                     boot: bootConfig,
                     discovered: discoveredConfig
@@ -190,42 +189,38 @@ extension OPA {
 
         // MARK: - Plan Injection / Validation
 
-        /// Returns the bundle as-is when its existing plans cover the
-        /// configured decision entrypoint, or a copy with a
-        /// ``MiniPlanner``-generated plan attached when the bundle has no
-        /// plan files.
+        /// Prepares the discovery bundle's policy set on each download and derives
+        /// the discovery query from it. A bundle with no plan files gets the
+        /// ``MiniPlanner``-generated fallback plan attached.
         ///
         /// Throws a descriptive error when the bundle ships with IR plans
         /// but none match the configured `discovery.decision` path.
-        private func prepareBundleForEvaluation(_ bundle: OPA.Bundle) throws -> OPA.Bundle {
+        private func prepareDiscoveryQuery(for bundle: OPA.Bundle) async throws -> OPA.Engine.PreparedQuery {
+            var bundle = bundle
             if bundle.planFiles.isEmpty {
-                var injected = bundle
-                injected.planFiles = [fallbackPlanFile]
-                return injected
+                bundle.planFiles = [fallbackPlanFile]
             }
 
-            // Collect plan names from every planFile in the bundle. An
-            // unparseable plan.json will error here rather than at query
-            // preparation time.
-            var planNames: [String] = []
-            for planFile in bundle.planFiles {
-                let policy = try IR.Policy(jsonData: planFile.data)
-                planNames.append(contentsOf: policy.plans?.plans.map(\.name) ?? [])
-            }
+            let engine = OPA.Engine(
+                bundles: ["discovery": bundle],
+                capabilities: nil
+            )
+            let policySet = try await engine.preparePolicySet()
 
-            guard planNames.contains(discoveryEntrypoint) else {
+            do {
+                return try policySet.query(discoveryQuery)
+            } catch let error where error.code == .unknownQuery {
+                let entrypoint = try queryToEntryPoint(discoveryQuery)
                 throw RuntimeError(
                     code: .invalidArgumentError,
                     message: """
-                        Discovery bundle ships plans \(planNames) but none matches the \
-                        configured `discovery.decision` entrypoint "\(discoveryEntrypoint)". \
+                        Discovery bundle ships plans \(policySet.entrypoints.sorted()) but none matches the \
+                        configured `discovery.decision` entrypoint "\(entrypoint)". \
                         Either remove `discovery.decision` (or change it to match an existing plan), \
                         or rebuild the discovery bundle with a plan at that path.
                         """
                 )
             }
-
-            return bundle
         }
 
         // MARK: - HTTPConfigProvider
@@ -248,31 +243,22 @@ extension OPA {
         /// Builds the full query string used to evaluate a discovery bundle
         /// from the `discovery.decision` config value.
         ///
-        /// Decision path convention (per the OPA spec):
-        /// - `nil` / empty -> query `data`
+        /// Decision path convention (matches OPA's discovery plugin):
+        /// - `nil` / empty / only slashes -> query `data`
         /// - `"example/discovery"` -> query `data.example.discovery`
+        /// - `"data/x"` or `"data.x"` -> query `data.data.x` (always prefixed)
         static func discoveryQuery(forDecision decision: String?) -> String {
-            guard let decision, !decision.isEmpty else {
+            guard let trimmed = decision?.trimmingCharacters(in: ["/"]), !trimmed.isEmpty else {
                 return "data"
             }
-            let dotPath = decision.trimmingCharacters(in: ["/"]).replacingOccurrences(of: "/", with: ".")
-            return dotPath.hasPrefix("data.") ? dotPath : "data.\(dotPath)"
+            return "data.\(trimmed.replacingOccurrences(of: "/", with: "."))"
         }
 
-        /// Evaluates the discovery bundle to produce a configuration.
+        /// Evaluates the prepared discovery query to produce a configuration.
         ///
-        /// The discovery bundle is loaded into a temporary engine and the
-        /// provided query is evaluated with an empty input. The result is
+        /// The query is evaluated with an empty input. The result is
         /// JSON-round-tripped into an ``OPA.Config``.
-        static func evaluateDiscoveryBundle(
-            bundle: OPA.Bundle,
-            query: String
-        ) async throws -> OPA.Config {
-            var engine = OPA.Engine(
-                bundles: ["discovery": bundle],
-                capabilities: nil
-            )
-            let preparedQuery = try await engine.prepareForEvaluation(query: query)
+        static func evaluateDiscoveryQuery(_ preparedQuery: OPA.Engine.PreparedQuery) async throws -> OPA.Config {
             let resultValue = try await preparedQuery.evaluate(input: .object([:]))
 
             // The engine returns a Rego result set:
