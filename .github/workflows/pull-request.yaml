@@ -29,9 +29,9 @@ jobs:
           - os: macos-latest
             xcode: "26.2"
             swift: "6.2.3"
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             swift: "6.1"
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             swift: "6.2"
     env:
       XCODE_VERSION: ${{ matrix.xcode }}
