@@ -205,6 +205,41 @@ struct BundleStoreTests {
         #expect(store.enforced.activatedAt == ["a": t0, "b": t1])
     }
 
+    @Test("revisions are nil with nothing enforced, and for a plan-less commit")
+    func revisionsNilWithoutActiveBundles() async throws {
+        var store = OPA.BundleStore()
+        #expect(store.enforced.revisions == nil)
+
+        store.update(name: "d", .downloaded(try makeDataOnlyBundle(), etag: nil, size: nil), now: t0)
+        let committed = store.commit(store.nextAttempt().candidate, policySet: nil, now: t0)
+        #expect(committed)
+        #expect(store.enforced.bundles.keys.sorted() == ["d"])
+        #expect(store.enforced.revisions == nil)
+    }
+
+    @Test("revisions follow the manifest revision of each active bundle")
+    func revisionsMatchManifests() async throws {
+        var store = OPA.BundleStore()
+        let bundleA = try makeExampleBundle(package: "a")
+        let bundleB = try makeExampleBundle(package: "b")
+        store.update(name: "a", .downloaded(bundleA, etag: nil, size: nil), now: t0)
+        store.update(name: "b", .downloaded(bundleB, etag: nil, size: nil), now: t0)
+        try await Self.activateAll(&store, now: t0)
+
+        #expect(
+            store.enforced.revisions == [
+                "a": .init(revision: bundleA.manifest.revision),
+                "b": .init(revision: bundleB.manifest.revision),
+            ])
+
+        let bundleA2 = try makeExampleBundle(package: "a")
+        store.update(name: "a", .downloaded(bundleA2, etag: nil, size: nil), now: t1)
+        try await Self.activateAll(&store, now: t1)
+
+        #expect(store.enforced.revisions?["a"] == .init(revision: bundleA2.manifest.revision))
+        #expect(store.enforced.revisions?["b"] == .init(revision: bundleB.manifest.revision))
+    }
+
     @Test("the next attempt brings every change up to date on top of the enforced set")
     func nextAttemptAppliesChanges() async throws {
         var store = OPA.BundleStore()
