@@ -289,6 +289,7 @@ public func makeRESTClientBundleLoader(
     bundleName: String = "test",
     etag: String? = nil,
     httpClientConfig: OPA.HTTPClientConfigSource? = nil,
+    httpClientCache: OPA.HTTPClientCache? = nil,
     logger: Logger? = nil
 ) throws -> OPA.RESTClientBundleLoader {
     TestLogging.ensureBootstrapped()
@@ -299,6 +300,7 @@ public func makeRESTClientBundleLoader(
         etag: etag,
         headers: nil,
         httpClientConfig: httpClientConfig,
+        httpClientCache: httpClientCache,
         logger: logger
     )
 }
