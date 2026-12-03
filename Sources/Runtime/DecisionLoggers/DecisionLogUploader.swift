@@ -2,6 +2,7 @@ import AsyncHTTPClient
 import Config
 import Foundation
 import Logging
+import NIOConcurrencyHelpers
 import NIOCore
 import Rego
 import SWCompression
@@ -23,6 +24,8 @@ extension OPA {
         private var httpClientCache: OPA.HTTPClientCache?
         private let logger: Logger
         private let credentialLoader: CredentialLoader
+        /// Shared by copies, so every upload through this uploader refines one estimate.
+        let chunkSizeEstimator = NIOLockedValueBox(ChunkSizeEstimator())
 
         /// Credential-type dispatch, built once and reused so per-loader caches
         /// (OAuth2 token, client-TLS cert) persist.
@@ -129,78 +132,37 @@ extension OPA {
             let body: Data
             /// Indices into encodeChunks' input.
             let eventIndices: [Int]
+            /// How many compressions we ran to settle this chunk.
+            let compressions: Int
         }
 
         /// Encodes `events` into one or more gzip-compressed JSON arrays, each
         /// within `uploadSizeLimitBytes`. Individual events that fail to encode,
         /// or that exceed the limit on their own, are dropped with a warning
         /// (matching OPA). Each event is encoded once and spliced into the array.
+        ///
+        /// We size each chunk from ``ChunkSizeEstimator``'s running ratio, so we
+        /// compress most chunks only once or twice.
         func encodeChunks(_ events: [OPA.DecisionLogEvent]) throws -> [Chunk] {
-            var chunks: [Chunk] = []
-            var batch: [(index: Int, encoded: Data)] = []
-            var lastGood: Data? = nil
-
-            /// Compresses `batch` as one JSON array.
-            func compressed() throws -> Data {
-                var json = Data("[".utf8)
-                for (i, element) in batch.enumerated() {
-                    if i > 0 { json.append(UInt8(ascii: ",")) }
-                    json.append(element.encoded)
-                }
-                json.append(UInt8(ascii: "]"))
-                return try GzipArchive.archive(data: json)
-            }
-
+            var encoded: [(index: Int, encoded: Data)] = []
+            encoded.reserveCapacity(events.count)
             for (index, event) in events.enumerated() {
                 // A cancelled caller shouldn't wait out encoding a large batch. The upload
                 // reports everything not sent.
                 try Task.checkCancellation()
-                let encoded: Data
                 do {
-                    encoded = try OPA.DecisionLogEvent.jsonEncoder.encode(event)
+                    encoded.append((index, try OPA.DecisionLogEvent.jsonEncoder.encode(event)))
                 } catch {
                     logger.warning("dropping decision log event \(event.decisionID) that failed to encode: \(error)")
-                    continue
-                }
-                batch.append((index, encoded))
-                let candidate = try compressed()
-                if candidate.count <= uploadSizeLimitBytes {
-                    lastGood = candidate
-                    continue
-                }
-
-                // Over the limit with this event included.
-                if batch.count == 1 {
-                    // A single event that won't fit. Drop it.
-                    logger.warning(
-                        "dropping decision log event exceeding upload_size_limit_bytes (\(candidate.count) > \(uploadSizeLimitBytes))"
-                    )
-                    batch.removeAll()
-                    lastGood = nil
-                    continue
-                }
-
-                // Flush the batch without this event, then start a new batch.
-                if let good = lastGood {
-                    chunks.append(Chunk(body: good, eventIndices: batch.dropLast().map(\.index)))
-                }
-                batch = [(index, encoded)]
-                let single = try compressed()
-                if single.count <= uploadSizeLimitBytes {
-                    lastGood = single
-                } else {
-                    logger.warning(
-                        "dropping decision log event exceeding upload_size_limit_bytes (\(single.count) > \(uploadSizeLimitBytes))"
-                    )
-                    batch.removeAll()
-                    lastGood = nil
                 }
             }
-
-            if !batch.isEmpty, let good = lastGood {
-                chunks.append(Chunk(body: good, eventIndices: batch.map(\.index)))
+            let packer = ChunkPacker(
+                limit: uploadSizeLimitBytes, estimator: chunkSizeEstimator,
+                compress: { try GzipArchive.archive(data: $0) })
+            return try packer.pack(encoded) { size in
+                logger.warning(
+                    "dropping decision log event exceeding upload_size_limit_bytes (\(size) > \(uploadSizeLimitBytes))")
             }
-            return chunks
         }
 
         // MARK: - HTTP
