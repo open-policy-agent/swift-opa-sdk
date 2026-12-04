@@ -1,3 +1,4 @@
+import AsyncHTTPClient
 import Crypto
 import Foundation
 import Rego
@@ -555,6 +556,29 @@ struct RuntimeHTTPBundleClientTLSAuthTests {
             }
             """
         try await runHappyPath(configJSON: configJSON)
+    }
+
+    // MARK: - Timeouts
+
+    @Test("response_header_timeout_seconds leaves the base configuration's timeouts alone")
+    func testResponseHeaderTimeoutKeepsBaseTimeouts() throws {
+        let env = try makeClientTLSEnv()
+        defer { env.cleanup() }
+
+        let plugin = try OPA.ClientTLSAuthPlugin(cert: env.clientCert, privateKey: env.clientKey)
+        let service = try OPA.ServiceConfig(
+            url: URL(string: "https://127.0.0.1")!, responseHeaderTimeoutSeconds: 3,
+            credentials: .clientTLS(plugin))
+        var base = HTTPClient.Configuration()
+        base.timeout = .init(connect: .seconds(7), read: .seconds(23), write: .seconds(29))
+
+        // The header timeout is a per-request deadline, so a shared service's
+        // clients don't differ by read timeout.
+        let config = try OPA.ClientTLSAuthPluginLoader(config: plugin).newHTTPClientConfig(
+            service: service, base: base)
+        #expect(config.timeout.connect == .seconds(7))
+        #expect(config.timeout.read == .seconds(23))
+        #expect(config.timeout.write == .seconds(29))
     }
 
     // MARK: - Test-Local Helpers

@@ -14,6 +14,8 @@ Bundles now follow OPA's "keep the last good bundles" behavior: a downloaded bun
  - A bundle set with no IR plans (no policy bundles, or only data bundles) is not active. Data bundles wait for a bundle with IR plans before activating. An update that would leave the active bundle set with no IR plans (for example, a policy bundle built without plans) is rejected, and the previous bundles stay active.
  - `decision()` throws `RuntimeError(code: .bundleUnpreparedError)` when no bundle set is active yet. It used to throw upstream's `RegoError(code: .noPlansFoundError)`.
  - Discovery always evaluates `data.<decision>`, like OPA. A `discovery.decision` that starts with `data` is no longer special, so `data/x` now queries `data.data.x`.
+ - `response_header_timeout_seconds` is now a per-request deadline for response headers (10 seconds by default, 0 or less disables it), and no longer sets the `client_tls` client's read timeout. Long polls get their long polling timeout on top. Unlike Go's `ResponseHeaderTimeout`, the deadline also covers waiting for a pooled connection, connecting, and redirects.
+ - Long polls longer than AsyncHTTPClient's read timeout (90 seconds by default) now get their full wait time. With no `httpClientConfig` or a `.tls` source, we raise the read timeout to cover it. With a `.fixed` or `.configuration` source, set the `read` timeout above the long polling timeout yourself.
  - Package: The minimum AsyncHTTPClient version is now 1.34.0, the first release with a comparable `dnsResolver`. To match its requirements, the package needs swift-nio 2.100.0 and swift-log 1.7.1. The package now needs Swift 6.2.3 or later (`swift-tools-version: 6.2.3`), since swift-log 1.17 and later don't build with Swift 6.2.0.
 
 ### Deprecations
@@ -23,6 +25,7 @@ Queries no longer need registering, since every entrypoint is prepared once when
 
 ### Additions
 
+ - Runtime: `response_header_timeout_seconds` also bounds each wait for the next response body chunk, so a bundle server that stalls mid-body fails the fetch with the new `ResponseBodyIdleTimeoutError`. The OAuth2 token request uses a fixed 10 second bound for both.
  - Runtime: The HTTP client cache also compares `dnsResolver` and `networkFrameworkWaitForConnectivity` when deciding whether a cached client matches a resolved configuration.
 
 ### Miscellaneous

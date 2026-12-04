@@ -70,6 +70,14 @@ final class PathState: @unchecked Sendable {
         get { lock.withLock { _longPollDelay } }
         set { lock.withLock { _longPollDelay = newValue } }
     }
+
+    /// If non-nil, a 200 body goes out in `chunks` pieces. We send the first
+    /// with the head, then each of the rest `interval` after the one before.
+    var bodyTrickle: (chunks: Int, interval: Duration)? {
+        get { lock.withLock { _bodyTrickle } }
+        set { lock.withLock { _bodyTrickle = newValue } }
+    }
+    private var _bodyTrickle: (chunks: Int, interval: Duration)?
 }
 
 // MARK: - Server State
@@ -230,10 +238,9 @@ final class TestBundleHandler: ChannelInboundHandler, @unchecked Sendable {
             }
 
             if let delay = pathState.longPollDelay {
-                let ms = Int64(delay.components.seconds * 1000)
                 let headCopy = head
                 let contextCopy = context
-                context.eventLoop.scheduleTask(in: .milliseconds(ms)) { [weak self] in
+                context.eventLoop.scheduleTask(in: TimeAmount(delay)) { [weak self] in
                     guard let self else { return }
                     self.writeResponse(context: contextCopy, head: headCopy, pathState: pathState)
                 }
@@ -285,10 +292,35 @@ final class TestBundleHandler: ChannelInboundHandler, @unchecked Sendable {
             responseHead.headers.add(name: "content-length", value: "\(body.count)")
 
             context.write(wrapOutboundOut(.head(responseHead)), promise: nil)
+            if let trickle = pathState.bodyTrickle {
+                let size = max(1, (body.count + trickle.chunks - 1) / trickle.chunks)
+                let pieces = stride(from: 0, to: body.count, by: size).map {
+                    body[body.startIndex + $0..<body.startIndex + min($0 + size, body.count)]
+                }
+                writeTrickle(context: context, pieces: pieces[...], interval: trickle.interval)
+                return
+            }
             var buffer = context.channel.allocator.buffer(capacity: body.count)
             buffer.writeBytes(body)
             context.write(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
             context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
         }
+    }
+
+    /// Writes the first piece now, and schedules the rest one `interval` apart.
+    private func writeTrickle(context: ChannelHandlerContext, pieces: ArraySlice<Data>, interval: Duration) {
+        if let piece = pieces.first {
+            var buffer = context.channel.allocator.buffer(capacity: piece.count)
+            buffer.writeBytes(piece)
+            context.writeAndFlush(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
+        }
+        let rest = pieces.dropFirst()
+        guard rest.isEmpty else {
+            context.eventLoop.assumeIsolated().scheduleTask(in: TimeAmount(interval)) {
+                self.writeTrickle(context: context, pieces: rest, interval: interval)
+            }
+            return
+        }
+        context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
     }
 }

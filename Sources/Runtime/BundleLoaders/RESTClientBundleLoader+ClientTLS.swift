@@ -3,8 +3,6 @@ import Config
 import Crypto
 import Foundation
 import NIOConcurrencyHelpers  // Needed for NIOLockedValueBox
-import NIOCore  // Needed for type TimeAmount
-import NIOHTTP1  // Needed for type HTTPHeaders
 import NIOSSL
 import Rego
 
@@ -89,12 +87,6 @@ extension OPA {
 
             var clientConfig = base
             clientConfig.tlsConfiguration = tlsConfig
-            if let secs = service.responseHeaderTimeoutSeconds {
-                clientConfig.timeout = HTTPClient.Configuration.Timeout(
-                    connect: clientConfig.timeout.connect,
-                    read: .seconds(secs)
-                )
-            }
             return clientConfig
         }
 

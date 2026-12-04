@@ -158,3 +158,18 @@ extension BundleFetchError {
         )
     }
 }
+
+/// A response body stalled: no bytes arrived for ``timeout``. That's the
+/// service's `response_header_timeout_seconds`, or the OAuth2 token request's
+/// fixed 10 second timeout.
+///
+/// Bundle loaders report it as the ``RuntimeFailure/cause`` of a
+/// ``BundleFetchError`` with the ``RuntimeError/Code/bundleLoadError`` code.
+public struct ResponseBodyIdleTimeoutError: Swift.Error, Equatable, Sendable, CustomStringConvertible {
+    /// The longest allowed wait for the next body chunk.
+    public let timeout: Duration
+
+    public var description: String {
+        "No response body bytes arrived for \(timeout)"
+    }
+}

@@ -207,12 +207,13 @@ public enum BundleResultError: Error {
 
 /// Build an OPA config JSON pointing at the given ETag test server.
 public func makeETagTestConfig(
-    baseURL: String, bundleName: String = "test", resourcePath: String = "/bundles/test.tar.gz"
+    baseURL: String, bundleName: String = "test", resourcePath: String = "/bundles/test.tar.gz",
+    responseHeaderTimeoutSeconds: Int? = nil
 ) -> String {
     """
     {
       "services": {
-        "test-svc": {"url": "\(baseURL)"}
+        "test-svc": {"url": "\(baseURL)"\(responseHeaderTimeoutField(responseHeaderTimeoutSeconds))}
       },
       "bundles": {
         "\(bundleName)": {
@@ -254,12 +255,13 @@ public func makeETagTestConfigWithLongPolling(
     resourcePath: String = "/bundles/test.tar.gz",
     minDelaySeconds: Int = 1,
     maxDelaySeconds: Int = 1,
-    longPollingTimeoutSeconds: Int = 30
+    longPollingTimeoutSeconds: Int = 30,
+    responseHeaderTimeoutSeconds: Int? = nil
 ) -> String {
     """
     {
       "services": {
-        "test-svc": {"url": "\(baseURL)"}
+        "test-svc": {"url": "\(baseURL)"\(responseHeaderTimeoutField(responseHeaderTimeoutSeconds))}
       },
       "bundles": {
         "\(bundleName)": {
@@ -274,6 +276,11 @@ public func makeETagTestConfigWithLongPolling(
       }
     }
     """
+}
+
+/// A service's `response_header_timeout_seconds` JSON field, or nothing when nil.
+private func responseHeaderTimeoutField(_ seconds: Int?) -> String {
+    seconds.map { #", "response_header_timeout_seconds": \#($0)"# } ?? ""
 }
 
 /// Construct a `RESTClientBundleLoader` from a config JSON string.

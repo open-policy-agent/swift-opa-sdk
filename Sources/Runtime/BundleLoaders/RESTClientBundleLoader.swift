@@ -2,8 +2,8 @@ import AsyncHTTPClient
 import Config
 import Foundation
 import Logging
-import NIOCore  // Needed for type TimeAmount
-import NIOHTTP1  // Needed for type HTTPHeaders
+import NIOCore  // ByteBuffer, TimeAmount
+import NIOHTTP1  // HTTPHeaders
 import Rego
 
 extension OPA {
@@ -111,6 +111,10 @@ extension OPA {
         public private(set) var httpClientConfig: HTTPClient.Configuration
 
         private let httpClientConfigSource: HTTPClientConfigSource?
+
+        /// The bounds on each request, from the service's `response_header_timeout_seconds`.
+        /// Internal and settable so tests can use short timeouts.
+        var responseTimeout: ResponseTimeout
 
         /// Optional cache of long-lived `HTTPClient`s. When present, each
         /// `load()` reuses an existing client keyed by service. When nil
@@ -254,6 +258,7 @@ extension OPA {
             self.bundleConfig = resource
             self.customHeaders = headers ?? [:]
             self.httpClientConfigSource = httpClientConfig
+            self.responseTimeout = ResponseTimeout(service: service)
             self.httpClientConfig = Self.baselineHTTPClientConfig(for: httpClientConfig)
             self.httpClientCache = httpClientCache
             self.polling = resource.downloaderConfig.polling
@@ -315,6 +320,7 @@ extension OPA {
             )
             self.customHeaders = headers ?? [:]
             self.httpClientConfigSource = httpClientConfig
+            self.responseTimeout = ResponseTimeout(service: service)
             self.httpClientConfig = Self.baselineHTTPClientConfig(for: httpClientConfig)
             self.httpClientCache = httpClientCache
             self.polling = discovery.downloaderConfig.polling
@@ -411,6 +417,28 @@ extension OPA {
             }
         }
 
+        /// Resolves the client configuration for one fetch, and the pool its
+        /// client comes from.
+        ///
+        /// When we own the timeouts, a regular fetch raises the read timeout to
+        /// cover the service's `response_header_timeout_seconds`. A long poll
+        /// raises it further to cover its wait time, and gets its own pooled
+        /// client only when that changes the read timeout.
+        func resolveHTTPClient(
+            longPollWaitSeconds: Int64?
+        ) async throws -> (configuration: HTTPClient.Configuration, pool: OPA.HTTPClientCache.PoolKey) {
+            let service = self.bundleConfig.service
+            let regular = HTTPClientConfigSource.raisingReadTimeout(
+                of: try await self.buildActiveHTTPClientConfig(), source: self.httpClientConfigSource,
+                timeout: ResponseTimeout(service: self.serviceConfig), longPollWait: .zero)
+            guard let wait = longPollWaitSeconds else { return (regular, .init(service: service)) }
+            let raised = HTTPClientConfigSource.raisingReadTimeout(
+                of: regular, source: self.httpClientConfigSource, timeout: self.responseTimeout,
+                longPollWait: .seconds(wait))
+            let pooledApart = raised.timeout.read != regular.timeout.read
+            return (raised, .init(service: service, longPollWaitSeconds: pooledApart ? wait : nil))
+        }
+
         /// Loads a bundle from the remote source, returning either a
         /// successfully parsed OPA bundle, or an error.
         ///
@@ -430,10 +458,23 @@ extension OPA {
                 httpRequest.headers.replaceOrAdd(name: k, value: v)
             }
 
+            // Set preference/long-polling headers.
+            // Future: Switch to the full "modes=snapshot,delta" when we support delta bundles.
+            var prefHeader = "modes=snapshot"
+            var longPollWaitSeconds: Int64? = nil
+            if self.longPollingEnabled, let wait = self.polling?.longPollingTimeoutSeconds {
+                prefHeader += ";wait=\(wait)"
+                longPollWaitSeconds = wait
+            }
+            httpRequest.headers.replaceOrAdd(name: "prefer", value: prefHeader)
+            let longPollWait = TimeAmount.seconds(longPollWaitSeconds ?? 0)
+
             // Config first, so a provider throw short-circuits before any
             // network I/O (an OAuth2 token request included).
+            let pool: OPA.HTTPClientCache.PoolKey
             do {
-                self.httpClientConfig = try await self.buildActiveHTTPClientConfig()
+                (self.httpClientConfig, pool) = try await self.resolveHTTPClient(
+                    longPollWaitSeconds: longPollWaitSeconds)
                 try await self.prepareCredentials(req: &httpRequest)
             } catch {
                 return .failed(error)
@@ -444,46 +485,24 @@ extension OPA {
                 httpRequest.headers.replaceOrAdd(name: "if-none-match", value: self.etag)
             }
 
-            // Set preference/long-polling headers.
-            // Future: Switch to the full "modes=snapshot,delta" when we support delta bundles.
-            var prefHeader = "modes=snapshot"
-            let usingLongPolling = self.longPollingEnabled && self.polling?.longPollingTimeoutSeconds != nil
-            if usingLongPolling {
-                prefHeader += ";wait=\(self.polling?.longPollingTimeoutSeconds ?? 0)"
-            }
-            httpRequest.headers.replaceOrAdd(name: "prefer", value: prefHeader)
-
             // Launch HTTP request, process response.
             do {
-                var longPollingTA: Int64 = 0
-                if let longPollTimeout = self.polling?.longPollingTimeoutSeconds, usingLongPolling {
-                    longPollingTA = longPollTimeout
-                }
-
                 // Reuse a warm HTTPClient from the cache when one is present,
                 // otherwise fall back to a one-off client for this request.
                 return try await OPA.HTTPClientCache.withClient(
                     cache: self.httpClientCache,
-                    service: self.bundleConfig.service,
+                    pool: pool,
                     configuration: self.httpClientConfig,
                     backgroundActivityLogger: nil,
                     { httpClient in
                         self.logger.debug("Attempting to fetch bundle from URL: \(self.fetchURL)")
-                        let response =
-                            if longPollingTA > 0 {
-                                try await httpClient.execute(httpRequest, timeout: .seconds(longPollingTA))
-                            } else {
-                                try await httpClient.execute(httpRequest, deadline: NIODeadline.distantFuture)
-                            }
-                        // Future: Add logger warning if Content-Type header values are off. (Validation done by OPA)
-
-                        // Collect the full response body into a ByteBuffer.
-                        let maxBytesLimit = 50 * 1024 * 1024  // 50 MB
-                        let body: ByteBuffer
-                        do {
-                            body = try await response.body.collect(upTo: maxBytesLimit)
-                        } catch {
-                            throw BundleFetchError(
+                        // A long poll gets its full wait time on top of the header timeout, and
+                        // each wait for the next body chunk gets the header timeout again.
+                        let (response, body) = try await httpClient.execute(
+                            httpRequest, boundedBy: self.responseTimeout, longPollWait: longPollWait,
+                            maxBodyBytes: 50 * 1024 * 1024  // 50 MB
+                        ) { error, response in
+                            BundleFetchError(
                                 code: .bundleLoadError,
                                 message:
                                     "Bundle download on url \(self.fetchURL) failed reading response body: \(error)",
@@ -492,6 +511,7 @@ extension OPA {
                                 host: self.fetchURL.host
                             )
                         }
+                        // Future: Add logger warning if Content-Type header values are off. (Validation done by OPA)
 
                         if response.status.code == 304 {
                             // The source confirms our current bundle is still

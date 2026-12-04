@@ -31,7 +31,9 @@ extension OPA {
     /// client is evicted and a new one built. The comparison covers the
     /// fields listed on `configsEquivalentForPooling` and rebuilds
     /// conservatively. A change only in a field it doesn't compare needs a
-    /// manual eviction.
+    /// manual eviction. The built-in loaders pool a long poll apart from
+    /// regular requests when they raise its read timeout, with one client per
+    /// service and long poll wait.
     ///
     /// ## Concurrency
     ///
@@ -40,12 +42,21 @@ extension OPA {
     /// installs a new client if the entry it compared against is still current.
     /// `HTTPClient.shutdown()` always runs *after* the lock is released.
     public final class HTTPClientCache: Sendable {
+        /// Identifies a pooled client.
+        struct PoolKey: Hashable, Sendable {
+            let service: String
+
+            /// The long poll wait in seconds for a long poll whose read timeout
+            /// we raised, or nil for a client shared with regular requests.
+            var longPollWaitSeconds: Int64? = nil
+        }
+
         private struct Entry: Sendable {
             let client: HTTPClient
             let configuration: HTTPClient.Configuration
         }
 
-        private let entries = Mutex<[String: Entry]>([:])
+        private let entries = Mutex<[PoolKey: Entry]>([:])
         private let eventLoopGroup: any EventLoopGroup
         private let logger: Logger
 
@@ -99,8 +110,23 @@ extension OPA {
             isolation: isolated (any Actor)? = #isolation,
             _ body: (HTTPClient) async throws -> sending T
         ) async throws -> T {
+            try await withClient(
+                cache: cache, pool: PoolKey(service: service), configuration: configuration,
+                backgroundActivityLogger: backgroundActivityLogger, isolation: isolation, body)
+        }
+
+        /// Runs `body` with an `HTTPClient` for `pool`, like the public
+        /// `withClient(cache:service:configuration:)`.
+        static func withClient<T>(
+            cache: OPA.HTTPClientCache?,
+            pool: PoolKey,
+            configuration: HTTPClient.Configuration,
+            backgroundActivityLogger: Logger?,
+            isolation: isolated (any Actor)? = #isolation,
+            _ body: (HTTPClient) async throws -> sending T
+        ) async throws -> T {
             if let cache {
-                let client = cache.client(service: service, configuration: configuration)
+                let client = cache.client(pool: pool, configuration: configuration)
                 return try await body(client)
             }
             return try await HTTPClient.withHTTPClient(
@@ -118,9 +144,14 @@ extension OPA {
         /// draining them, so a request in flight on the superseded client is
         /// interrupted.
         public func client(service: String, configuration: HTTPClient.Configuration) -> HTTPClient {
+            self.client(pool: PoolKey(service: service), configuration: configuration)
+        }
+
+        /// Returns the cached client for `pool`, like ``client(service:configuration:)``.
+        func client(pool: PoolKey, configuration: HTTPClient.Configuration) -> HTTPClient {
             while true {
                 // We compare outside the lock, since the TLS comparison uses reflection.
-                let existing = entries.withLock { $0[service] }
+                let existing = entries.withLock { $0[pool] }
                 if let existing,
                     Self.configsEquivalentForPooling(existing.configuration, configuration, logger: self.logger)
                 {
@@ -128,9 +159,9 @@ extension OPA {
                 }
                 let replacement: (fresh: HTTPClient, stale: HTTPClient?)? = entries.withLock { entries in
                     // Another caller changed the entry since our snapshot, so we compare again.
-                    guard entries[service]?.client === existing?.client else { return nil }
+                    guard entries[pool]?.client === existing?.client else { return nil }
                     let fresh = HTTPClient(eventLoopGroup: self.eventLoopGroup, configuration: configuration)
-                    entries[service] = Entry(client: fresh, configuration: configuration)
+                    entries[pool] = Entry(client: fresh, configuration: configuration)
                     return (fresh, existing?.client)
                 }
                 guard let replacement else { continue }
@@ -146,18 +177,8 @@ extension OPA {
         /// Evicts and shuts down the cached clients for the given services.
         /// Used when a config generation change drops services from the config.
         public func evict(services: some Sequence<String>) {
-            let stale: [HTTPClient] = entries.withLock { entries in
-                var removed: [HTTPClient] = []
-                for service in services {
-                    if let entry = entries.removeValue(forKey: service) {
-                        removed.append(entry.client)
-                    }
-                }
-                return removed
-            }
-            for client in stale {
-                self.shutdownDetached(client)
-            }
+            let services = Set(services)
+            self.evict { services.contains($0.service) }
         }
 
         /// Evicts and shuts down every cached client whose service is not in
@@ -165,15 +186,17 @@ extension OPA {
         /// clients for services that are no longer referenced are released
         /// promptly rather than lingering until teardown.
         public func retainOnly(services: Set<String>) {
+            self.evict { !services.contains($0.service) }
+        }
+
+        /// Evicts and shuts down the cached clients whose keys match `isStale`.
+        private func evict(where isStale: (PoolKey) -> Bool) {
             let stale: [HTTPClient] = entries.withLock { entries in
-                let removedKeys = entries.keys.filter { !services.contains($0) }
-                var removed: [HTTPClient] = []
-                for key in removedKeys {
-                    if let entry = entries.removeValue(forKey: key) {
-                        removed.append(entry.client)
-                    }
+                let removed = entries.filter { isStale($0.key) }
+                for key in removed.keys {
+                    entries.removeValue(forKey: key)
                 }
-                return removed
+                return removed.values.map(\.client)
             }
             for client in stale {
                 self.shutdownDetached(client)

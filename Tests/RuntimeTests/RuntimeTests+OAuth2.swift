@@ -1,5 +1,6 @@
 import Crypto
 import Foundation
+import NIOCore  // NIOTooManyBytesError
 import Rego
 import SwiftASN1
 import Testing
@@ -275,6 +276,45 @@ struct RuntimeHTTPBundleOAuth2Tests {
 
         let bundleRequests = bundleServer.state.requests.filter { $0.uri == "/bundles/bundle.tar.gz" }
         #expect(bundleRequests.isEmpty, "No bundle request should be made with a bad token_type")
+    }
+
+    // MARK: - Token body read failure
+
+    @Test("OAuth2 client credentials: a token body read failure is a bundleLoadError")
+    func testTokenBodyReadFailureIsWrapped() async throws {
+        let env = try makeOAuth2Env()
+        defer { env.cleanup() }
+        let tokenPath = "/oauth2/token"
+
+        // Over the 1 MB token body limit.
+        let tokenServer = try await TestBundleServer.start(
+            paths: [
+                tokenPath: PathState(
+                    data: Data(repeating: 0x20, count: 1024 * 1024 + 1),
+                    etag: nil,
+                    contentType: "application/json"
+                )
+            ],
+            tls: TestBundleServerTLSOptions(
+                serverCertPath: env.serverCert,
+                serverKeyPath: env.serverKey,
+                clientCACertPath: nil
+            )
+        )
+        defer { Task { try? await tokenServer.shutdown() } }
+
+        let configJSON = oauth2ConfigJSON(
+            bundleBaseURL: "http://127.0.0.1:1",
+            tokenURL: "\(tokenServer.baseURL)\(tokenPath)",
+            extra: "")
+        var loader = try makeRESTClientBundleLoader(configJSON: configJSON)
+
+        let error = try requireBundleLoadFailure(await loader.load(), context: "oversized token body")
+        let fetchError = try #require(error as? BundleFetchError)
+        #expect(fetchError.code == .bundleLoadError)
+        #expect(fetchError.httpStatus == 200)
+        #expect(fetchError.host == "127.0.0.1")
+        #expect(fetchError.cause is NIOTooManyBytesError)
     }
 }
 

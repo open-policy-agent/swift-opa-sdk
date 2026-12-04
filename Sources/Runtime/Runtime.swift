@@ -547,10 +547,11 @@ public typealias DecisionIDGenerator = @Sendable () async throws -> String
 // MARK: - HTTP client cache control
 
 extension OPA.Runtime {
-    /// Evicts the cached HTTP client for `service`, forcing the next poll to
-    /// build a fresh one. Useful when a credential or certificate has rotated
-    /// out of band in a way the SDK cannot observe (e.g. an in-memory cert
-    /// supplied through a closure-based ``OPA/HTTPClientConfigSource``).
+    /// Evicts the cached HTTP clients for `service` (its regular and long poll
+    /// clients), forcing the next poll to build fresh ones. Useful when a
+    /// credential or certificate has rotated out of band in a way the SDK
+    /// cannot observe (e.g. an in-memory cert supplied through a
+    /// closure-based ``OPA/HTTPClientConfigSource``).
     public func evictCachedHTTPClient(forService service: String) {
         self.httpClientCache.evict(services: [service])
     }

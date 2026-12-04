@@ -278,6 +278,27 @@ struct HTTPClientCacheTests {
         await cache.shutdownAll()
     }
 
+    @Test("long polls get their own pooled client per service and wait time")
+    func longPollsGetOwnClients() async {
+        let cache = OPA.HTTPClientCache()
+        let pool = OPA.HTTPClientCache.PoolKey(service: "svc", longPollWaitSeconds: 120)
+        let regularConfig = config(read: .seconds(90))
+        let longPollConfig = config(read: .seconds(130))
+        let regular = cache.client(service: "svc", configuration: regularConfig)
+        let longPoll = cache.client(pool: pool, configuration: longPollConfig)
+        #expect(regular !== longPoll)
+        #expect(cache.client(service: "svc", configuration: regularConfig) === regular)
+        #expect(cache.client(pool: pool, configuration: longPollConfig) === longPoll)
+
+        // Evicting a service drops its long poll clients too.
+        cache.evict(services: ["svc"])
+        let longPollAgain = cache.client(pool: pool, configuration: longPollConfig)
+        #expect(longPollAgain !== longPoll)
+        cache.retainOnly(services: [])
+        #expect(cache.client(pool: pool, configuration: longPollConfig) !== longPollAgain)
+        await cache.shutdownAll()
+    }
+
     @Test("evictAll rebuilds every client on next lookup")
     func evictAllRebuilds() async {
         let cache = OPA.HTTPClientCache()
