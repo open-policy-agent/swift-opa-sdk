@@ -1,5 +1,6 @@
 import AsyncHTTPClient
 import Config
+import Logging
 import NIOConcurrencyHelpers  // NIOLockedValueBox
 import NIOCore
 import NIOHTTP1  // HTTPMethod
@@ -7,23 +8,48 @@ import NIOSSL
 import Rego
 
 extension OPA {
-    /// Supplies a `TLSConfiguration` on demand.
-    public typealias TLSConfigurationProvider = @Sendable () async throws -> TLSConfiguration
+    /// Identifies the service an HTTP client is for, as passed to the
+    /// ``HTTPClientConfigSource`` provider closures.
+    public struct ServiceInfo: Equatable, Sendable {
+        /// The service's key in the OPA config's `services` section.
+        public let name: String
 
-    /// Supplies a complete `HTTPClient.Configuration` on demand.
-    public typealias HTTPClientConfigurationProvider = @Sendable () async throws -> HTTPClient.Configuration
+        /// The service's config, as parsed from the OPA config.
+        public let config: OPA.ServiceConfig
+
+        public init(name: String, config: OPA.ServiceConfig) {
+            self.name = name
+            self.config = config
+        }
+    }
+
+    /// Supplies a `TLSConfiguration` on demand, for the given service.
+    public typealias TLSConfigurationProvider = @Sendable (ServiceInfo) async throws -> TLSConfiguration
+
+    /// Supplies a complete `HTTPClient.Configuration` on demand, for the given service.
+    public typealias HTTPClientConfigurationProvider =
+        @Sendable (ServiceInfo) async throws -> HTTPClient.Configuration
 
     /// Where an HTTP bundle loader gets its `HTTPClient.Configuration`.
     ///
     /// The closure cases are invoked on every `load()` and make the caller the
     /// sole owner of TLS: nothing from the OPA config contributes to
-    /// `tlsConfiguration`.
+    /// `tlsConfiguration`. Each call receives a ``ServiceInfo`` naming the
+    /// service the client is for, since one source serves every service in the config.
     ///
     /// Whatever the source, the built-in loaders bound each request by the
     /// service's `response_header_timeout_seconds` (10s by default, 0 or less
     /// disables it). It caps the wait for response headers, and then each wait
     /// for a response body chunk. A long poll gets its wait time on top of the
     /// header bound, or its wait time plus 10 seconds when the bound is disabled.
+    ///
+    /// ```swift
+    /// let runtime = try OPA.Runtime(
+    ///     config: config,
+    ///     httpClientConfig: .tls { service in
+    ///         try await identityStore.tlsConfiguration(for: service.name)
+    ///     })
+    /// ```
     public enum HTTPClientConfigSource: Sendable {
         /// A configuration fixed at construction time, timeouts included.
         ///
@@ -36,6 +62,10 @@ extension OPA {
         ///
         /// The built-in loaders raise the `read` timeout when a request needs
         /// longer, such as a long poll.
+        ///
+        /// We stop waiting for the provider when a load is cancelled, so one that
+        /// ignores cancellation can still be running when the next load calls it.
+        /// Providers should honor cancellation and be safe to call concurrently.
         case tls(TLSConfigurationProvider)
 
         /// The whole configuration from the provider, timeouts included. The
@@ -43,7 +73,121 @@ extension OPA {
         ///
         /// AsyncHTTPClient's `read` timeout runs while a server holds a long poll,
         /// so set it above the long polling wait time plus `response_header_timeout_seconds`.
+        ///
+        /// We stop waiting for the provider when a load is cancelled, so one that
+        /// ignores cancellation can still be running when the next load calls it.
+        /// Providers should honor cancellation and be safe to call concurrently.
         case configuration(HTTPClientConfigurationProvider)
+    }
+}
+
+extension OPA.HTTPClientConfigSource {
+    /// Resolves `source` into the `HTTPClient.Configuration` for one request
+    /// to `service`, invoking the provider closure when the source has one.
+    ///
+    /// Custom ``OPA/HTTPBundleLoader`` types can call this once per request to
+    /// resolve the client configuration like the built-in loaders do. Equal
+    /// results then share a pooled client in ``OPA/HTTPClientCache``.
+    ///
+    /// When we own the timeouts (`nil` and ``tls(_:)``), we raise the `read`
+    /// timeout to cover the service's `response_header_timeout_seconds` when
+    /// that is longer, as the built-in loaders do for regular requests. The
+    /// built-in loaders also bound each request by `response_header_timeout_seconds`,
+    /// and raise the `read` timeout further for long polls. A custom loader
+    /// applies its own request bounds.
+    ///
+    /// - `nil`: `HTTPClient.Configuration.singletonConfiguration`.
+    /// - ``fixed(_:)``: the injected configuration.
+    /// - ``tls(_:)``: the singleton configuration with the provider's `tlsConfiguration`.
+    /// - ``configuration(_:)``: the provider's configuration, verbatim.
+    ///
+    /// A `clientTLS` credential layers onto the `nil` and ``fixed(_:)`` cases,
+    /// and is ignored for the provider cases (which own TLS). If the task is
+    /// cancelled while a provider runs, we throw `CancellationError` at once,
+    /// without waiting for a provider that ignores cancellation.
+    ///
+    /// - Parameters:
+    ///   - source: Where the configuration comes from. `nil` uses the defaults.
+    ///   - clientTLS: The service's `client_tls` credential, if it has one.
+    ///   - service: The service the request goes to, passed to the provider.
+    /// - Returns: The configuration for the request's `HTTPClient`.
+    /// - Throws: Whatever the provider throws, a `client_tls` loading error,
+    ///   or `CancellationError`.
+    public static func resolve(
+        _ source: Self?,
+        clientTLS: OPA.ClientTLSAuthPluginLoader?,
+        service: OPA.ServiceInfo
+    ) async throws -> HTTPClient.Configuration {
+        let resolved = try await resolveSource(source, clientTLS: clientTLS, service: service)
+        return raisingReadTimeout(
+            of: resolved, source: source, timeout: OPA.ResponseTimeout(service: service.config), longPollWait: .zero)
+    }
+
+    /// The configuration `source` yields for `service`, before the timeout is raised.
+    private static func resolveSource(
+        _ source: Self?,
+        clientTLS: OPA.ClientTLSAuthPluginLoader?,
+        service: OPA.ServiceInfo
+    ) async throws -> HTTPClient.Configuration {
+        switch source {
+        case .none:
+            guard let clientTLS else { return HTTPClient.Configuration.singletonConfiguration }
+            return try clientTLS.newHTTPClientConfig(service: service.config, base: .singletonConfiguration)
+        case .fixed(let injected):
+            guard let clientTLS else { return injected }
+            return try clientTLS.newHTTPClientConfig(service: service.config, base: injected)
+        case .tls(let provider):
+            var clientConfig = HTTPClient.Configuration.singletonConfiguration
+            clientConfig.tlsConfiguration = try await abandoningOnCancel { try await provider(service) }
+            return clientConfig
+        case .configuration(let provider):
+            return try await abandoningOnCancel { try await provider(service) }
+        }
+    }
+
+    /// Returns `provider`'s result, or throws `CancellationError` once this task
+    /// is cancelled, without waiting for a provider that ignores cancellation.
+    private static func abandoningOnCancel<T: Sendable>(
+        _ provider: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let (results, continuation) = AsyncThrowingStream<T, any Error>.makeStream()
+        let task = Task {
+            do {
+                continuation.yield(try await provider())
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        // Iteration ends on cancellation, which also cancels the provider.
+        continuation.onTermination = { _ in task.cancel() }
+        for try await result in results { return result }
+        throw CancellationError()
+    }
+
+    /// Warns when a provider closure in `source` makes the service's
+    /// `client_tls` credential inert. `consumer` names what the client is for.
+    static func warnIfClientTLSIgnored(
+        _ source: Self?,
+        clientTLS: OPA.ClientTLSAuthPluginLoader?,
+        serviceName: String,
+        consumer: String,
+        logger: Logger
+    ) {
+        guard let clientTLS else { return }
+        switch source {
+        case .none, .fixed:
+            return
+        case .tls, .configuration:
+            logger.warning(
+                """
+                Ignoring services['\(serviceName)'] credentials.client_tls: an \
+                httpClientConfig provider closure owns TLS for \(consumer), so \
+                client_tls.cert=\(clientTLS.config.cert) is never read.
+                """
+            )
+        }
     }
 }
 

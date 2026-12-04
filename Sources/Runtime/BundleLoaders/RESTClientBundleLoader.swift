@@ -379,58 +379,28 @@ extension OPA {
 
         // MARK: - HTTP client configuration
 
-        /// Resolves the `HTTPClient.Configuration` for a single `load()`,
-        /// invoking the provider closure when the source carries one.
-        private func buildActiveHTTPClientConfig() async throws -> HTTPClient.Configuration {
-            switch self.httpClientConfigSource {
-            case .none:
-                guard let clientTLS = self.clientTLSLoader else {
-                    return HTTPClient.Configuration.singletonConfiguration
-                }
-                return try clientTLS.newHTTPClientConfig(
-                    service: self.serviceConfig, base: .singletonConfiguration)
-            case .fixed(let injected):
-                guard let clientTLS = self.clientTLSLoader else { return injected }
-                return try clientTLS.newHTTPClientConfig(service: self.serviceConfig, base: injected)
-            case .tls(let provider):
-                var clientConfig = HTTPClient.Configuration.singletonConfiguration
-                clientConfig.tlsConfiguration = try await provider()
-                return clientConfig
-            case .configuration(let provider):
-                return try await provider()
-            }
-        }
-
         private func warnIfClientTLSCredentialIgnored() {
-            guard let clientTLS = self.clientTLSLoader else { return }
-            switch self.httpClientConfigSource {
-            case .none, .fixed:
-                return
-            case .tls, .configuration:
-                self.logger.warning(
-                    """
-                    Ignoring services['\(self.bundleConfig.service)'] credentials.client_tls: an \
-                    httpClientConfig provider closure owns TLS for bundle '\(self.name)', so \
-                    client_tls.cert=\(clientTLS.config.cert) is never read.
-                    """
-                )
-            }
+            HTTPClientConfigSource.warnIfClientTLSIgnored(
+                self.httpClientConfigSource,
+                clientTLS: self.clientTLSLoader,
+                serviceName: self.bundleConfig.service,
+                consumer: "bundle '\(self.name)'",
+                logger: self.logger)
         }
 
         /// Resolves the client configuration for one fetch, and the pool its
         /// client comes from.
         ///
-        /// When we own the timeouts, a regular fetch raises the read timeout to
-        /// cover the service's `response_header_timeout_seconds`. A long poll
-        /// raises it further to cover its wait time, and gets its own pooled
-        /// client only when that changes the read timeout.
+        /// Regular fetches resolve like the public `resolve(_:clientTLS:service:)`.
+        /// A long poll raises the read timeout to cover its wait time, and gets
+        /// its own pooled client only when that changes the read timeout.
         func resolveHTTPClient(
             longPollWaitSeconds: Int64?
         ) async throws -> (configuration: HTTPClient.Configuration, pool: OPA.HTTPClientCache.PoolKey) {
             let service = self.bundleConfig.service
-            let regular = HTTPClientConfigSource.raisingReadTimeout(
-                of: try await self.buildActiveHTTPClientConfig(), source: self.httpClientConfigSource,
-                timeout: ResponseTimeout(service: self.serviceConfig), longPollWait: .zero)
+            let regular = try await HTTPClientConfigSource.resolve(
+                self.httpClientConfigSource, clientTLS: self.clientTLSLoader,
+                service: ServiceInfo(name: service, config: self.serviceConfig))
             guard let wait = longPollWaitSeconds else { return (regular, .init(service: service)) }
             let raised = HTTPClientConfigSource.raisingReadTimeout(
                 of: regular, source: self.httpClientConfigSource, timeout: self.responseTimeout,

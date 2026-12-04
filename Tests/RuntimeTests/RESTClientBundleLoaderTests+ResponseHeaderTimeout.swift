@@ -298,9 +298,9 @@ struct ResponseTimeoutBoundsTests {
         var source: OPA.HTTPClientConfigSource? {
             switch self {
             case .unset: nil
-            case .tls: .tls { .makeClientConfiguration() }
+            case .tls: .tls { _ in .makeClientConfiguration() }
             case .fixed: .fixed(HTTPClient.Configuration())
-            case .configuration: .configuration { HTTPClient.Configuration() }
+            case .configuration: .configuration { _ in HTTPClient.Configuration() }
             }
         }
 

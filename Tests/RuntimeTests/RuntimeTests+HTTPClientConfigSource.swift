@@ -34,7 +34,7 @@ struct RuntimeHTTPClientConfigSourceTests {
         let calls = NIOLockedValueBox(0)
         _ = try makeRESTClientBundleLoader(
             configJSON: makeETagTestConfig(baseURL: "https://example.com"),
-            httpClientConfig: .tls {
+            httpClientConfig: .tls { _ in
                 calls.withLockedValue { $0 += 1 }
                 return TLSConfiguration.makeClientConfiguration()
             })
@@ -50,7 +50,7 @@ struct RuntimeHTTPClientConfigSourceTests {
         let calls = NIOLockedValueBox(0)
         var loader = try makeRESTClientBundleLoader(
             configJSON: makeETagTestConfig(baseURL: server.baseURL),
-            httpClientConfig: .tls {
+            httpClientConfig: .tls { _ in
                 calls.withLockedValue { $0 += 1 }
                 return TLSConfiguration.makeClientConfiguration()
             })
@@ -69,7 +69,7 @@ struct RuntimeHTTPClientConfigSourceTests {
         let calls = NIOLockedValueBox(0)
         var loader = try makeRESTClientBundleLoader(
             configJSON: makeETagTestConfig(baseURL: server.baseURL),
-            httpClientConfig: .configuration {
+            httpClientConfig: .configuration { _ in
                 calls.withLockedValue { $0 += 1 }
                 return Self.shortTimeoutConfiguration()
             })
@@ -78,6 +78,128 @@ struct RuntimeHTTPClientConfigSourceTests {
             _ = try requireBundleLoadSuccess(await loader.load())
         }
         #expect(calls.withLockedValue { $0 } == 3)
+    }
+
+    // MARK: - Service context
+
+    @Test("each loader's provider call names that loader's service")
+    func testProvidersReceiveTheirService() async throws {
+        let seen = NIOLockedValueBox<[OPA.ServiceInfo]>([])
+        let source: OPA.HTTPClientConfigSource = .tls { service in
+            seen.withLockedValue { $0.append(service) }
+            throw ProviderFailure.identityUnavailable
+        }
+        let configJSON = """
+            {
+              "services": {
+                "a-svc": {"url": "https://a.example.com"},
+                "b-svc": {"url": "https://b.example.com"}
+              },
+              "bundles": {
+                "a": {"service": "a-svc", "resource": "/a.tar.gz"},
+                "b": {"service": "b-svc", "resource": "/b.tar.gz"}
+              }
+            }
+            """
+        for bundle in ["a", "b"] {
+            var loader = try makeRESTClientBundleLoader(
+                configJSON: configJSON, bundleName: bundle, httpClientConfig: source)
+            _ = try requireBundleLoadFailure(await loader.load())
+        }
+
+        let services = seen.withLockedValue { $0 }
+        #expect(services.map(\.name) == ["a-svc", "b-svc"])
+        #expect(services.map(\.config.url.host) == ["a.example.com", "b.example.com"])
+    }
+
+    @Test("the discovery loader's provider call names the discovery service")
+    func testDiscoveryProviderReceivesItsService() async throws {
+        let seen = NIOLockedValueBox<[String]>([])
+        let config = try JSONDecoder().decode(
+            OPA.Config.self, from: Data(Self.recordingDiscoveryConfigJSON(id: "unused").utf8))
+        var loader = try OPA.RESTClientBundleLoader(
+            discoveryConfig: config,
+            httpClientConfig: .configuration { service in
+                seen.withLockedValue { $0.append(service.name) }
+                throw ProviderFailure.identityUnavailable
+            })
+
+        _ = try requireBundleLoadFailure(await loader.load())
+        #expect(seen.withLockedValue { $0 } == ["svc"])
+    }
+
+    /// A service named `svc` at `https://example.com`.
+    private static func exampleService() throws -> OPA.ServiceInfo {
+        OPA.ServiceInfo(
+            name: "svc", config: try OPA.ServiceConfig(url: try #require(URL(string: "https://example.com"))))
+    }
+
+    @Test("resolve passes the service to the provider and returns its configuration")
+    func testResolvePassesService() async throws {
+        let service = try Self.exampleService()
+        let resolved = try await OPA.HTTPClientConfigSource.resolve(
+            .configuration { context in
+                var clientConfig = HTTPClient.Configuration()
+                clientConfig.dnsOverride = [context.name: context.config.url.host ?? ""]
+                return clientConfig
+            },
+            clientTLS: nil, service: service)
+        #expect(resolved.dnsOverride == ["svc": "example.com"])
+    }
+
+    /// A header timeout over the singleton's 90s read timeout makes the loader
+    /// raise the read timeout, so `resolve` has to raise it the same way.
+    @Test(
+        "resolve matches the configuration the built-in loader pools for regular requests",
+        arguments: [false, true])
+    func testResolveMatchesLoaderPooledConfig(tlsProvider: Bool) async throws {
+        let configJSON = makeETagTestConfig(baseURL: "https://example.com", responseHeaderTimeoutSeconds: 120)
+        let source: OPA.HTTPClientConfigSource? =
+            tlsProvider ? .tls { _ in TLSConfiguration.makeClientConfiguration() } : nil
+        let loader = try makeRESTClientBundleLoader(configJSON: configJSON, httpClientConfig: source)
+        let builtIn = try await loader.resolveHTTPClient(longPollWaitSeconds: nil)
+
+        let config = try JSONDecoder().decode(OPA.Config.self, from: Data(configJSON.utf8))
+        let service = try #require(config.services["test-svc"])
+        let custom = try await OPA.HTTPClientConfigSource.resolve(
+            source, clientTLS: nil, service: OPA.ServiceInfo(name: "test-svc", config: service))
+
+        #expect(custom.timeout.read == .seconds(120))
+        #expect(builtIn.configuration.timeout.read == .seconds(120))
+
+        // A custom loader's client for the service is the one the built-in loader pooled.
+        let cache = OPA.HTTPClientCache()
+        let pooled = cache.client(pool: builtIn.pool, configuration: builtIn.configuration)
+        #expect(cache.client(service: "test-svc", configuration: custom) === pooled)
+        await cache.shutdownAll()
+    }
+
+    @Test("resolve abandons a provider that ignores cancellation")
+    func testResolveAbandonsProviderOnCancel() async throws {
+        let service = try Self.exampleService()
+        let started = NIOLockedValueBox(false)
+        let release = NIOLockedValueBox(false)
+        defer { release.withLockedValue { $0 = true } }
+        let resolving = Task {
+            try await OPA.HTTPClientConfigSource.resolve(
+                .tls { _ in
+                    started.withLockedValue { $0 = true }
+                    while !release.withLockedValue({ $0 }) { await Task.yield() }
+                    return TLSConfiguration.makeClientConfiguration()
+                },
+                clientTLS: nil, service: service)
+        }
+        // We cancel only once the provider runs, so resolve has to abandon it.
+        let startDeadline = ContinuousClock.now + .seconds(5)
+        while !started.withLockedValue({ $0 }), ContinuousClock.now < startDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(started.withLockedValue { $0 })
+
+        let start = ContinuousClock.now
+        resolving.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await resolving.value }
+        #expect(ContinuousClock.now - start < .seconds(2))
     }
 
     // MARK: - Rotation
@@ -100,7 +222,7 @@ struct RuntimeHTTPClientConfigSourceTests {
         ])
         var loader = try makeRESTClientBundleLoader(
             configJSON: makeETagTestConfig(baseURL: server.baseURL),
-            httpClientConfig: .tls {
+            httpClientConfig: .tls { _ in
                 let identity = identities.next()
                 return try Self.clientTLSConfiguration(
                     certPath: identity.cert, keyPath: identity.key, trusting: env.serverCert)
@@ -134,7 +256,7 @@ struct RuntimeHTTPClientConfigSourceTests {
         ])
         var loader = try makeRESTClientBundleLoader(
             configJSON: makeETagTestConfig(baseURL: server.baseURL),
-            httpClientConfig: .configuration {
+            httpClientConfig: .configuration { _ in
                 let identity = identities.next()
                 var clientConfig = Self.shortTimeoutConfiguration()
                 clientConfig.tlsConfiguration = try Self.clientTLSConfiguration(
@@ -169,7 +291,7 @@ struct RuntimeHTTPClientConfigSourceTests {
             from: Data(makeETagTestConfigWithPolling(baseURL: server.baseURL).utf8))
         let rt = try OPA.Runtime(
             config: config,
-            httpClientConfig: .configuration {
+            httpClientConfig: .configuration { _ in
                 let identity = identities.next()
                 var clientConfig = Self.shortTimeoutConfiguration()
                 clientConfig.tlsConfiguration = try Self.clientTLSConfiguration(
@@ -195,7 +317,7 @@ struct RuntimeHTTPClientConfigSourceTests {
     func testProviderThrowSurfacesAsLoadFailure() async throws {
         var loader = try makeRESTClientBundleLoader(
             configJSON: makeETagTestConfig(baseURL: "https://example.com"),
-            httpClientConfig: .tls { throw ProviderFailure.identityUnavailable })
+            httpClientConfig: .tls { _ in throw ProviderFailure.identityUnavailable })
 
         let error = try requireBundleLoadFailure(await loader.load())
         #expect(
@@ -211,7 +333,7 @@ struct RuntimeHTTPClientConfigSourceTests {
         let calls = NIOLockedValueBox(0)
         var loader = try makeRESTClientBundleLoader(
             configJSON: makeETagTestConfig(baseURL: server.baseURL),
-            httpClientConfig: .tls {
+            httpClientConfig: .tls { _ in
                 let call = calls.withLockedValue {
                     $0 += 1
                     return $0
@@ -235,7 +357,7 @@ struct RuntimeHTTPClientConfigSourceTests {
 
         var loader = try makeRESTClientBundleLoader(
             configJSON: oauth2ConfigJSON(servers: servers, extra: ""),
-            httpClientConfig: .configuration { throw ProviderFailure.identityUnavailable })
+            httpClientConfig: .configuration { _ in throw ProviderFailure.identityUnavailable })
 
         _ = try requireBundleLoadFailure(await loader.load())
         #expect(servers.bundle.state.requests.isEmpty, "no bundle request must be issued")
@@ -253,7 +375,7 @@ struct RuntimeHTTPClientConfigSourceTests {
 
         var loader = try makeRESTClientBundleLoader(
             configJSON: makeETagTestConfig(baseURL: server.baseURL),
-            httpClientConfig: .configuration {
+            httpClientConfig: .configuration { _ in
                 var clientConfig = HTTPClient.Configuration()
                 clientConfig.timeout = HTTPClient.Configuration.Timeout(
                     connect: Self.marker, read: .seconds(19))
@@ -271,7 +393,7 @@ struct RuntimeHTTPClientConfigSourceTests {
 
         var loader = try makeRESTClientBundleLoader(
             configJSON: makeETagTestConfig(baseURL: server.baseURL),
-            httpClientConfig: .tls {
+            httpClientConfig: .tls { _ in
                 var tls = TLSConfiguration.makeClientConfiguration()
                 tls.minimumTLSVersion = .tlsv1
                 tls.certificateVerification = .none
@@ -284,6 +406,10 @@ struct RuntimeHTTPClientConfigSourceTests {
         #expect(
             active.minimumTLSVersion == .tlsv1,
             "no TLS 1.2 floor is imposed; composing one is the caller's job")
+        #expect(
+            loader.httpClientConfig.timeout.connect
+                == HTTPClient.Configuration.singletonConfiguration.timeout.connect,
+            "every non-TLS field comes from the singleton configuration")
     }
 
     // MARK: - Precedence over credentials.client_tls
@@ -306,7 +432,7 @@ struct RuntimeHTTPClientConfigSourceTests {
             configJSON: Self.clientTLSConfigJSON(
                 baseURL: server.baseURL, cert: rogueCert, privateKey: rogueKey,
                 caCert: env.serverCert),
-            httpClientConfig: .tls {
+            httpClientConfig: .tls { _ in
                 try Self.clientTLSConfiguration(
                     certPath: env.clientCert, keyPath: env.clientKey, trusting: env.serverCert)
             })
@@ -325,7 +451,7 @@ struct RuntimeHTTPClientConfigSourceTests {
         var loader = try makeRESTClientBundleLoader(
             configJSON: Self.clientTLSConfigJSON(
                 baseURL: server.baseURL, cert: "\(missing).crt", privateKey: "\(missing).key"),
-            httpClientConfig: .tls { TLSConfiguration.makeClientConfiguration() })
+            httpClientConfig: .tls { _ in TLSConfiguration.makeClientConfiguration() })
 
         _ = try requireBundleLoadSuccess(
             await loader.load(), context: "the client_tls cert paths must never be opened")
@@ -340,7 +466,7 @@ struct RuntimeHTTPClientConfigSourceTests {
         _ = try makeRESTClientBundleLoader(
             configJSON: Self.clientTLSConfigJSON(
                 baseURL: "https://example.com", cert: env.clientCert, privateKey: env.clientKey),
-            httpClientConfig: .tls { TLSConfiguration.makeClientConfiguration() },
+            httpClientConfig: .tls { _ in TLSConfiguration.makeClientConfiguration() },
             logger: Logger(label: "test.http-client-config-source") { _ in capture })
 
         let warnings = capture.messages(atLeast: .warning)
@@ -380,7 +506,7 @@ struct RuntimeHTTPClientConfigSourceTests {
         _ = try OPA.DiscoveryConfigProvider(
             bootConfig: bootConfig,
             bundleLoaders: [OPA.RecordingHTTPBundleLoader.self],
-            httpClientConfig: .tls { TLSConfiguration.makeClientConfiguration() })
+            httpClientConfig: .tls { _ in TLSConfiguration.makeClientConfiguration() })
 
         let observed = try #require(
             RecordingHTTPLoaderRegistry.shared.observation(id: id),
@@ -401,7 +527,7 @@ struct RuntimeHTTPClientConfigSourceTests {
 
         _ = try OPA.Runtime(
             config: bootConfig,
-            httpClientConfig: .configuration { Self.shortTimeoutConfiguration() },
+            httpClientConfig: .configuration { _ in Self.shortTimeoutConfiguration() },
             bundleLoaders: [OPA.RecordingHTTPBundleLoader.self])
 
         let observed = try #require(
