@@ -36,6 +36,7 @@ Queries no longer need registering, since every entrypoint is prepared once when
  - Runtime: A bundle update that only changes data reuses the compiled policies.
  - Runtime: Discovery compiles its bundle once per download, and re-evaluates it without recompiling on a 304 Not Modified.
  - Runtime: HTTP clients now pool correctly for TLS configurations with unset PSK providers, instead of being rebuilt on every request.
+ - Runtime: Long-polling bundle and discovery loaders wait out the polling delay after a failed poll, like OPA, instead of retrying at once.
 
 ## 0.0.5
 

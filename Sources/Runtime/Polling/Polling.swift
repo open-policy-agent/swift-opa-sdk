@@ -49,7 +49,8 @@ extension OPA {
         ///
         /// `wait` is injectable so tests can run the loop with zero delay and
         /// drive termination via cancellation. Long-polling loaders skip the
-        /// inter-poll wait (the wait already happened inside `load()`).
+        /// inter-poll wait after a successful poll (the wait already happened
+        /// inside `load()`). After a failed poll we always wait, like OPA.
         public static func runBundleLoop<L: OPA.BundleLoader>(
             _ loader: inout L,
             name: String,
@@ -60,8 +61,12 @@ extension OPA {
                 let update = await loader.load()
                 if Task.isCancelled { break }  // don't report a poll that raced cancellation
                 sink(name, update)
+                // A long poll already waited inside `load()`, so after a successful
+                // one we poll again at once. After a failure we wait out the polling
+                // delay, so an unreachable server doesn't get a tight retry loop.
+                let failed = if case .failed = update { true } else { false }
                 let longPoll = (loader as? any OPA.HTTPBundleLoader)?.isLongPollingEnabled() ?? false
-                if longPoll { continue }
+                if longPoll && !failed { continue }
                 do { try await wait(nextDelaySeconds(loader.pollingConfig)) } catch { break }
             }
         }
@@ -75,12 +80,18 @@ extension OPA {
             while !Task.isCancelled {
                 let result = await provider.load()
                 if Task.isCancelled { break }
+                let succeeded: Bool
                 switch result {
-                case .success(let config): sink(.updated(config))
-                case .failure(let error): sink(.failed(error))
+                case .success(let config):
+                    sink(.updated(config))
+                    succeeded = true
+                case .failure(let error):
+                    sink(.failed(error))
+                    succeeded = false
                 }
+                // As in the bundle loop, only a successful long poll skips the delay.
                 let longPoll = (provider as? any OPA.HTTPConfigProvider)?.isLongPollingEnabled() ?? false
-                if longPoll { continue }
+                if longPoll && succeeded { continue }
                 do { try await wait(nextDelaySeconds(provider.pollingConfig())) } catch { break }
             }
         }
