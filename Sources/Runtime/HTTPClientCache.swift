@@ -1,6 +1,6 @@
 import AsyncHTTPClient
 import Logging
-import NIOCore  // EventLoopGroup, TimeAmount
+import NIOCore  // EventLoopGroup
 import NIOSSL  // TLSConfiguration
 import Rego
 import Synchronization  // Mutex
@@ -28,17 +28,19 @@ extension OPA {
     /// Entries are keyed by service name, and validated on every lookup
     /// against the resolved `HTTPClient.Configuration`. When the resolved
     /// configuration changes (e.g. a rotated client certificate), the stale
-    /// client is evicted and a new one built. Comparison of configs is
-    /// conservative, so a changed config never incorrectly reuses a client.
+    /// client is evicted and a new one built. The comparison covers the
+    /// fields listed on `configsEquivalentForPooling` and rebuilds
+    /// conservatively. A change only in a field it doesn't compare needs a
+    /// manual eviction.
     ///
     /// ## Concurrency
     ///
-    /// State is guarded by a single `Mutex`. All mutations (lookup, compare,
-    /// insert, evict) are synchronous under the lock. The only async work,
-    /// `HTTPClient.shutdown()`, always runs *after* the lock is released,
-    /// so the lock is never held across an `await`.
+    /// State is guarded by a single `Mutex`, which is never held across an
+    /// `await`. A lookup compares configurations outside the lock, and only
+    /// installs a new client if the entry it compared against is still current.
+    /// `HTTPClient.shutdown()` always runs *after* the lock is released.
     public final class HTTPClientCache: Sendable {
-        private struct Entry {
+        private struct Entry: Sendable {
             let client: HTTPClient
             let configuration: HTTPClient.Configuration
         }
@@ -116,21 +118,27 @@ extension OPA {
         /// draining them, so a request in flight on the superseded client is
         /// interrupted.
         public func client(service: String, configuration: HTTPClient.Configuration) -> HTTPClient {
-            let (client, stale): (HTTPClient, HTTPClient?) = entries.withLock { entries in
-                if let existing = entries[service],
-                    Self.configsEquivalentForPooling(existing.configuration, configuration)
+            while true {
+                // We compare outside the lock, since the TLS comparison uses reflection.
+                let existing = entries.withLock { $0[service] }
+                if let existing,
+                    Self.configsEquivalentForPooling(existing.configuration, configuration, logger: self.logger)
                 {
-                    return (existing.client, nil)
+                    return existing.client
                 }
-                let stale = entries[service]?.client
-                let fresh = HTTPClient(eventLoopGroup: self.eventLoopGroup, configuration: configuration)
-                entries[service] = Entry(client: fresh, configuration: configuration)
-                return (fresh, stale)
+                let replacement: (fresh: HTTPClient, stale: HTTPClient?)? = entries.withLock { entries in
+                    // Another caller changed the entry since our snapshot, so we compare again.
+                    guard entries[service]?.client === existing?.client else { return nil }
+                    let fresh = HTTPClient(eventLoopGroup: self.eventLoopGroup, configuration: configuration)
+                    entries[service] = Entry(client: fresh, configuration: configuration)
+                    return (fresh, existing?.client)
+                }
+                guard let replacement else { continue }
+                if let stale = replacement.stale {
+                    self.shutdownDetached(stale)
+                }
+                return replacement.fresh
             }
-            if let stale {
-                self.shutdownDetached(stale)
-            }
-            return client
         }
 
         // MARK: - Eviction
@@ -224,23 +232,28 @@ extension OPA {
 
         // MARK: - Configuration equivalence
 
-        /// Conservative equivalence check for pooling: reports `true` only
-        /// when the relevant fields for connection identity all match, so a
-        /// changed configuration never reuses a stale client (it may only
-        /// cause an unnecessary rebuild).
+        /// Equivalence check for pooling: reports `true` only when the fields
+        /// compared below all match, so we rebuild conservatively.
         ///
-        /// TLS is compared via `TLSConfiguration.bestEffortEquals`, which
-        /// ensures no false-positives. We also compare the publicly-comparable
-        /// fields that affect connection identity or behavior.
-        /// A handful of fields are not publicly comparable or are
-        /// observability hooks (`tracer`, the debug initializers). A caller
-        /// who varies only those fields out-of-band can force a rebuild via
-        /// the `Runtime`'s manual eviction API.
+        /// We compare TLS field by field via reflection, in ``tlsFieldsEqual(_:_:)``.
+        /// If reflection doesn't show `TLSConfiguration`'s fields, we fall back
+        /// to NIOSSL's `bestEffortEquals`, which can only cause rebuilds, and warn
+        /// once on `logger`. We also compare the
+        /// publicly-comparable fields that affect connection identity or behavior.
+        /// We skip fields that are not publicly comparable (`redirectConfiguration`,
+        /// `decompression`) and observability hooks (`tracing`, the debug
+        /// initializers). A caller who varies only those fields out-of-band can
+        /// force a rebuild via the `Runtime`'s manual eviction API.
+        ///
+        /// If NIOSSL made `TLSConfiguration` `Equatable`, and AsyncHTTPClient did
+        /// the same for `HTTPClient.Configuration`, we could drop the reflection
+        /// and compare the skipped fields too.
         static func configsEquivalentForPooling(
             _ a: HTTPClient.Configuration,
-            _ b: HTTPClient.Configuration
+            _ b: HTTPClient.Configuration,
+            logger: Logger? = nil
         ) -> Bool {
-            guard Self.tlsConfigsEqual(a.tlsConfiguration, b.tlsConfiguration) else {
+            guard Self.tlsConfigsEqual(a.tlsConfiguration, b.tlsConfiguration, logger: logger) else {
                 return false
             }
             return a.timeout.connect == b.timeout.connect
@@ -250,20 +263,102 @@ extension OPA {
                 && a.proxy == b.proxy
                 && a.httpVersion == b.httpVersion
                 && a.dnsOverride == b.dnsOverride
+                && a.dnsResolver == b.dnsResolver
+                && a.networkFrameworkWaitForConnectivity == b.networkFrameworkWaitForConnectivity
                 && a.maximumUsesPerConnection == b.maximumUsesPerConnection
                 && a.enableMultipath == b.enableMultipath
                 && a.localAddress == b.localAddress
         }
 
-        private static func tlsConfigsEqual(_ a: TLSConfiguration?, _ b: TLSConfiguration?) -> Bool {
+        private static func tlsConfigsEqual(
+            _ a: TLSConfiguration?, _ b: TLSConfiguration?, logger: Logger?
+        ) -> Bool {
             switch (a, b) {
             case (nil, nil):
                 return true
             case (let lhs?, let rhs?):
+                if let equal = tlsFieldsEqual(lhs, rhs) { return equal }
+                warnFieldWalkUnavailable(logger)
                 return lhs.bestEffortEquals(rhs)
             default:
                 return false
             }
         }
+
+        /// Whether we've already warned about falling back to `bestEffortEquals`,
+        /// so we warn once per process.
+        private static let warnedFieldWalkUnavailable = Atomic<Bool>(false)
+
+        /// Warns once that we fell back to `bestEffortEquals`. Its unset-PSK bug
+        /// makes equal TLS configurations compare unequal, so without our field
+        /// walk the cache may rebuild a client on every request. The warning makes
+        /// that visible instead of a silent slowdown.
+        private static func warnFieldWalkUnavailable(_ logger: Logger?) {
+            guard let logger else { return }
+            let (first, _) = warnedFieldWalkUnavailable.compareExchange(
+                expected: false, desired: true, ordering: .relaxed)
+            guard first else { return }
+            logger.warning(
+                """
+                Reflection doesn't show NIOSSL's TLSConfiguration fields, so we \
+                compare TLS configurations with bestEffortEquals. Pooled HTTP \
+                clients may be rebuilt on every request.
+                """
+            )
+        }
+
+        /// Whether reflection shows `TLSConfiguration`'s stored fields. We check
+        /// once, on a default configuration. Reflection shows none when NIOSSL
+        /// was built without reflection metadata, or under Embedded Swift.
+        static let tlsFieldWalkAvailable: Bool = {
+            let probe = TLSConfiguration.makeClientConfiguration()
+            return !(probe is any CustomReflectable) && !Mirror(reflecting: probe).children.isEmpty
+        }()
+
+        /// Compares every stored field of `a` and `b`, or returns nil when
+        /// reflection doesn't show them (see ``tlsFieldWalkAvailable``).
+        ///
+        /// NIOSSL's `bestEffortEquals` compares the raw bytes of the PSK provider
+        /// optionals, and an unset one can hold stale bytes. So we compare an
+        /// `Equatable` field by value. Any other field (closures, and anything
+        /// NIOSSL adds that isn't `Equatable`) matches when unset on both sides,
+        /// or when its stored bytes match, which only a copy does.
+        static func tlsFieldsEqual(_ a: TLSConfiguration, _ b: TLSConfiguration) -> Bool? {
+            guard tlsFieldWalkAvailable else { return nil }
+            let lhs = Mirror(reflecting: a).children
+            let rhs = Mirror(reflecting: b).children
+            return zip(lhs, rhs).allSatisfy { l, r in
+                if let value = l.value as? any Equatable { return value.isEqual(to: r.value) }
+                if isNil(l.value) || isNil(r.value) { return isNil(l.value) && isNil(r.value) }
+                return sameBytes(l.value, r.value)
+            }
+        }
+
+        private static func isNil(_ value: Any) -> Bool {
+            let mirror = Mirror(reflecting: value)
+            return mirror.displayStyle == .optional && mirror.children.isEmpty
+        }
+
+        /// Compares the stored bytes, so closures match only as copies (as in NIOSSL).
+        /// We only call this on set values. Bytes that differ only in padding make
+        /// equal values compare unequal, which only costs a rebuild.
+        ///
+        /// We open `a` explicitly, so we compare its payload rather than the
+        /// `Any` box around it.
+        private static func sameBytes(_ a: Any, _ b: Any) -> Bool {
+            func compare<T>(_ a: T) -> Bool {
+                guard let b = b as? T else { return false }
+                return withUnsafeBytes(of: a) { lhs in
+                    withUnsafeBytes(of: b) { lhs.elementsEqual($0) }
+                }
+            }
+            return _openExistential(a, do: compare)
+        }
+    }
+}
+
+extension Equatable {
+    fileprivate func isEqual(to other: Any) -> Bool {
+        (other as? Self) == self
     }
 }

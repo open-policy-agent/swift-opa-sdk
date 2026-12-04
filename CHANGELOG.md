@@ -21,11 +21,16 @@ Bundles now follow OPA's "keep the last good bundles" behavior: a downloaded bun
 The query registration API is deprecated, and the following methods are now no-ops: `addQuery`, `addQueries`, `removeQuery`, `removeQueries`, `queries`, and the `queries:` argument of the `Runtime` initializers.
 Queries no longer need registering, since every entrypoint is prepared once when a Runtime's bundles activate. These will be removed in a future release.
 
+### Additions
+
+ - Runtime: The HTTP client cache also compares `dnsResolver` and `networkFrameworkWaitForConnectivity` when deciding whether a cached client matches a resolved configuration.
+
 ### Miscellaneous
 
  - Runtime: Decisions evaluate against one prepared policy set, instead of compiling the full bundle set once per registered query.
  - Runtime: A bundle update that only changes data reuses the compiled policies.
  - Runtime: Discovery compiles its bundle once per download, and re-evaluates it without recompiling on a 304 Not Modified.
+ - Runtime: HTTP clients now pool correctly for TLS configurations with unset PSK providers, instead of being rebuilt on every request.
 
 ## 0.0.5
 
