@@ -14,6 +14,7 @@ Bundles now follow OPA's "keep the last good bundles" behavior: a downloaded bun
  - A bundle set with no IR plans (no policy bundles, or only data bundles) is not active. Data bundles wait for a bundle with IR plans before activating. An update that would leave the active bundle set with no IR plans (for example, a policy bundle built without plans) is rejected, and the previous bundles stay active.
  - `decision()` throws `RuntimeError(code: .bundleUnpreparedError)` when no bundle set is active yet. It used to throw upstream's `RegoError(code: .noPlansFoundError)`.
  - Discovery always evaluates `data.<decision>`, like OPA. A `discovery.decision` that starts with `data` is no longer special, so `data/x` now queries `data.data.x`.
+ - Package: The minimum AsyncHTTPClient version is now 1.34.0, the first release with a comparable `dnsResolver`. To match its requirements, the package needs swift-nio 2.100.0 and swift-log 1.7.1. The package now needs Swift 6.2.3 or later (`swift-tools-version: 6.2.3`), since swift-log 1.17 and later don't build with Swift 6.2.0.
 
 ### Deprecations
 
