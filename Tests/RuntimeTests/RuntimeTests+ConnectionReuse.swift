@@ -59,7 +59,7 @@ struct HTTPClientCacheConnectionReuseTests {
 
         // The `.configuration` provider is invoked on every load but returns an
         // unchanging config, so the client should still be reused.
-        let source: OPA.HTTPClientConfigSource = .configuration { HTTPClient.Configuration() }
+        let source: OPA.HTTPClientConfigSource = .configuration { _ in HTTPClient.Configuration() }
         var loader = try OPA.RESTClientBundleLoader(
             config: config, bundleResourceName: "test",
             httpClientConfig: source, httpClientCache: cache)
@@ -78,7 +78,7 @@ struct HTTPClientCacheConnectionReuseTests {
         // Return an unchanging config for the first two loads, then a config
         // with a different timeout, which must evict + rebuild the client.
         let loadCount = NIOLockedValueBox(0)
-        let source: OPA.HTTPClientConfigSource = .configuration {
+        let source: OPA.HTTPClientConfigSource = .configuration { _ in
             let n = loadCount.withLockedValue { value -> Int in
                 value += 1
                 return value

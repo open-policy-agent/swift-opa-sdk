@@ -61,8 +61,10 @@ extension OPA {
 
         // MARK: - Token fetch
 
-        /// Timeout for the token endpoint HTTP request (matches the Go
-        /// plugin's hardcoded parameters).
+        /// This timeout value determines how long the token request will wait for
+        /// response headers. The timeout is then also used for maximum wait times
+        /// between body chunks. It's fixed at 10 seconds, whatever the service's
+        /// `response_header_timeout_seconds`.
         private static let tokenRequestTimeoutSeconds: Int64 = 10
 
         private func fetchToken(service: ServiceConfig) async throws -> CachedToken {
@@ -109,7 +111,7 @@ extension OPA {
             // FUTURE: the loader's own `httpClientConfig` is not threaded in, so
             // `.fixed` / `.tls` / `.configuration` sources never reach the token
             // endpoint. It keeps using the global default HTTP client config plus
-            // a hardcoded 10-second deadline, matching the Go plugin.
+            // a fixed 10-second timeout.
             var tls = TLSConfiguration.makeClientConfiguration()
             tls.minimumTLSVersion = .tlsv12
             if service.allowInsecureTLS == true {
@@ -118,7 +120,9 @@ extension OPA {
             var clientConfig = HTTPClient.Configuration.singletonConfiguration
             clientConfig.tlsConfiguration = tls
 
-            let deadline: NIODeadline = .now() + .seconds(Self.tokenRequestTimeoutSeconds)
+            // The token request has its own fixed timeout.
+            let timeout = ResponseTimeout(seconds: Self.tokenRequestTimeoutSeconds)
+            let host = URL(string: config.tokenURL)?.host
 
             // The token endpoint uses a one-off, ephemeral client for now.
             return try await OPA.HTTPClientCache.withClient(
@@ -127,9 +131,18 @@ extension OPA {
                 configuration: clientConfig,
                 backgroundActivityLogger: nil
             ) { client in
-                let response = try await client.execute(request, deadline: deadline)
-                let maxBytes = 1 * 1024 * 1024  // 1 MB max size for token response.
-                let buffer = try await response.body.collect(upTo: maxBytes)
+                let (response, buffer) = try await client.execute(
+                    request, boundedBy: timeout,
+                    maxBodyBytes: 1 * 1024 * 1024  // 1 MB max size for token response.
+                ) { error, response in
+                    BundleFetchError(
+                        code: .bundleLoadError,
+                        message: "OAuth2 token endpoint response body read failed: \(error)",
+                        cause: error,
+                        httpStatus: Int(response.status.code),
+                        host: host
+                    )
+                }
 
                 guard (200..<300).contains(response.status.code) else {
                     throw BundleFetchError(
@@ -137,7 +150,7 @@ extension OPA {
                         message:
                             "OAuth2 token endpoint returned \(response.status.code): \(String(buffer: buffer))",
                         httpStatus: Int(response.status.code),
-                        host: URL(string: config.tokenURL)?.host
+                        host: host
                     )
                 }
 
@@ -150,7 +163,7 @@ extension OPA {
                         code: .bundleLoadError,
                         message: "Failed to decode OAuth2 token endpoint response: \(error)",
                         cause: error,
-                        host: URL(string: config.tokenURL)?.host
+                        host: host
                     )
                 }
 
@@ -160,7 +173,7 @@ extension OPA {
                         code: .bundleLoadError,
                         message:
                             "OAuth2 token endpoint returned unsupported token_type: \(decoded.tokenType)",
-                        host: URL(string: config.tokenURL)?.host
+                        host: host
                     )
                 }
 
@@ -169,7 +182,7 @@ extension OPA {
                     throw BundleFetchError(
                         code: .bundleLoadError,
                         message: "OAuth2 token endpoint returned an empty access_token",
-                        host: URL(string: config.tokenURL)?.host
+                        host: host
                     )
                 }
 

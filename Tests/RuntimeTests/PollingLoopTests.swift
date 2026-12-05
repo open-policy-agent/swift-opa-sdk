@@ -196,6 +196,22 @@ struct PollingLoopTests {
         #expect(waitCount.withLock { $0 } == 0)
     }
 
+    @Test("a failed long poll waits out the polling delay, instead of retrying in a tight loop")
+    func failedLongPollDoesNotSpin() async throws {
+        let b = try makeExampleBundle()
+        let waitCount = Mutex<Int>(0)
+        let loader = ScriptedBundleLoader(
+            script: [.success(b), .failure(LoopTestError()), .success(b)], longPolling: true)
+
+        let updates = await collectBundleUpdates(
+            count: 3, wait: { _ in waitCount.withLock { $0 += 1 } }, loader: loader)
+
+        // Successful long polls skip the wait, so the one wait follows the failure.
+        // It runs before the third load, so it has happened by the third update.
+        #expect(updates.count == 3)
+        #expect(waitCount.withLock { $0 } == 1)
+    }
+
     @Test("normal loaders wait between polls")
     func normalPollingWaits() async throws {
         let b = try makeExampleBundle()
@@ -248,6 +264,21 @@ struct ConfigLoopTests {
 
         #expect(updates.count == 3)
         #expect(waitCount.withLock { $0 } == 0)
+    }
+
+    @Test("a failed long-polling config load waits out the polling delay, instead of retrying in a tight loop")
+    func failedLongPollDoesNotSpin() async throws {
+        let cfg = try emptyConfig()
+        let waitCount = Mutex<Int>(0)
+        let provider = ScriptedConfigProvider(
+            script: [.success(cfg), .failure(LoopTestError()), .success(cfg)], longPolling: true)
+
+        let updates = await collectConfigUpdates(
+            count: 3, wait: { _ in waitCount.withLock { $0 += 1 } }, provider: provider)
+
+        // Successful long polls skip the wait, so the one wait follows the failure.
+        #expect(updates.count == 3)
+        #expect(waitCount.withLock { $0 } == 1)
     }
 
     @Test("normal providers wait between polls")

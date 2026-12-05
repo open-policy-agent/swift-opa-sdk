@@ -3,8 +3,6 @@ import Config
 import Crypto
 import Foundation
 import NIOConcurrencyHelpers  // Needed for NIOLockedValueBox
-import NIOCore  // Needed for type TimeAmount
-import NIOHTTP1  // Needed for type HTTPHeaders
 import NIOSSL
 import Rego
 
@@ -65,9 +63,9 @@ extension OPA {
 
             // Attach client cert/key (mTLS). In Go this is wired via
             // `GetClientCertificate` for per-handshake reload; NIOSSL has no
-            // direct equivalent, so we load at config-build time. The outer
-            // `RESTClientBundleLoader` is responsible for rebuilding the
-            // HTTPClient when config/cert changes happen on disk.
+            // direct equivalent, so we load at config-build time. Callers
+            // rebuild the config per request, and ``OPA/HTTPClientCache``
+            // replaces the HTTPClient when the result changes.
             let (chain, key) = try loadCertificate()
             tlsConfig.certificateChain = chain.map { .certificate($0) }
             tlsConfig.privateKey = .privateKey(key)
@@ -89,12 +87,6 @@ extension OPA {
 
             var clientConfig = base
             clientConfig.tlsConfiguration = tlsConfig
-            if let secs = service.responseHeaderTimeoutSeconds {
-                clientConfig.timeout = HTTPClient.Configuration.Timeout(
-                    connect: clientConfig.timeout.connect,
-                    read: .seconds(secs)
-                )
-            }
             return clientConfig
         }
 

@@ -14,10 +14,26 @@ extension OPA {
         public let url: URL
         public let headers: [String: String]?
         public let allowInsecureTLS: Bool?
+        /// This timeout value determines how long a request will wait for response
+        /// headers. The timeout is then also used for maximum wait times between
+        /// body chunks. Defaults to 10 seconds if nil. A long poll waits for
+        /// headers up to its long polling timeout plus this.
+        ///
+        /// 0 or less disables the body chunk bound, and the header bound for
+        /// regular requests. A long poll then waits for headers up to its long
+        /// polling timeout plus 10 seconds. The HTTP client's own `read` timeout
+        /// still applies (90 seconds in AsyncHTTPClient's default configuration).
+        ///
+        /// Unlike Go's `ResponseHeaderTimeout`, the header wait starts when the
+        /// request is queued, so it also covers waiting for a pooled connection,
+        /// connecting, and every redirect hop.
         public let responseHeaderTimeoutSeconds: Int64?
         public let tls: ServerTLSConfig?
         public let credentials: Credentials?
         public let type: String?
+
+        /// OPA's REST client default for `response_header_timeout_seconds`.
+        package static let defaultResponseHeaderTimeoutSeconds: Int64 = 10
 
         private enum CodingKeys: String, CodingKey {
             case name

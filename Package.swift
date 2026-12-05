@@ -1,4 +1,4 @@
-// swift-tools-version: 6.1
+// swift-tools-version: 6.2.3
 
 import PackageDescription
 
@@ -23,10 +23,10 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/open-policy-agent/swift-opa", from: "0.0.12"),
         .package(url: "https://github.com/apple/swift-certificates.git", from: "1.0.0"),
-        .package(url: "https://github.com/apple/swift-log", from: "1.6.0"),
-        .package(url: "https://github.com/apple/swift-nio.git", from: "2.81.0"),
+        .package(url: "https://github.com/apple/swift-log", from: "1.7.1"),
+        .package(url: "https://github.com/apple/swift-nio.git", from: "2.100.0"),
         .package(url: "https://github.com/apple/swift-nio-ssl.git", from: "2.30.0"),
-        .package(url: "https://github.com/swift-server/async-http-client", from: "1.21.0"),
+        .package(url: "https://github.com/swift-server/async-http-client", from: "1.34.0"),
         // TODO: Swap for whatever our solution ends up being.
         // Placeholder until we decide how to handle tar.gz wrangling:
         .package(url: "https://github.com/tsolomko/SWCompression", from: "4.9.1"),

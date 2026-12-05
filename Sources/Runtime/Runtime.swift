@@ -190,6 +190,7 @@ extension OPA {
         ///   - headers: Custom HTTP headers to set on every request made by
         ///     HTTP-based bundle loaders, including the discovery bundle loader.
         ///   - httpClientConfig: Where bundle loaders get their HTTP client configuration.
+        ///     Provider closures receive the ``OPA/ServiceInfo`` of each client's service.
         ///   - bundleLoaders: BundleLoader types to use, in priority order.
         ///   - configProvider: An optional config provider. If nil and `config.discovery`
         ///     is set, a ``DiscoveryConfigProvider`` is created automatically.
@@ -547,10 +548,11 @@ public typealias DecisionIDGenerator = @Sendable () async throws -> String
 // MARK: - HTTP client cache control
 
 extension OPA.Runtime {
-    /// Evicts the cached HTTP client for `service`, forcing the next poll to
-    /// build a fresh one. Useful when a credential or certificate has rotated
-    /// out of band in a way the SDK cannot observe (e.g. an in-memory cert
-    /// supplied through a closure-based ``OPA/HTTPClientConfigSource``).
+    /// Evicts the cached HTTP clients for `service` (its regular and long poll
+    /// clients), forcing the next poll to build fresh ones. Useful when a
+    /// credential or certificate has rotated out of band in a way the SDK
+    /// cannot observe (e.g. an in-memory cert supplied through a
+    /// closure-based ``OPA/HTTPClientConfigSource``).
     public func evictCachedHTTPClient(forService service: String) {
         self.httpClientCache.evict(services: [service])
     }
