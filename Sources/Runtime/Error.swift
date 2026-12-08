@@ -41,6 +41,9 @@ public struct RuntimeError: RuntimeFailure {
 
             // Discovery errors
             case discoveryNotSupported
+
+            // Decision log errors
+            case decisionLogUploadError
         }
 
         private let internalCode: InternalCode
@@ -66,6 +69,11 @@ public struct RuntimeError: RuntimeFailure {
 
         // Discovery-related codes
         public static let discoveryNotSupported = Code(.discoveryNotSupported)
+
+        // Decision log codes
+        /// A decision log upload failed. The cause is the upload's error, and the
+        /// unsent events stay buffered.
+        public static let decisionLogUploadError = Code(.decisionLogUploadError)
     }
 
     /// A code representing the high-level domain of the error.
@@ -98,6 +106,7 @@ extension RuntimeError.Code: CustomStringConvertible {
         case .bundleUnpreparedError: return "bundleUnpreparedError"
         case .invalidArgumentError: return "invalidArgumentError"
         case .discoveryNotSupported: return "discoveryNotSupported"
+        case .decisionLogUploadError: return "decisionLogUploadError"
         }
     }
 }

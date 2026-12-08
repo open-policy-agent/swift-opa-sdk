@@ -1,6 +1,5 @@
 import AST
 import Foundation
-import Rego
 
 extension AST.RegoValue {
     // patch returns a new RegoValue consisting of

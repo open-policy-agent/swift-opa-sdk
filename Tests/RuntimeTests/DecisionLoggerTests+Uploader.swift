@@ -32,6 +32,7 @@ func makeServiceConfig(url: String, responseHeaderTimeoutSeconds: Int64? = nil) 
 }
 
 func makeDecisionLogsConfig(
+    plugin: String? = nil,
     service: String = "svc",
     bufferType: String = eventBufferType,
     bufferSizeLimitBytes: Int64? = nil,
@@ -39,7 +40,8 @@ func makeDecisionLogsConfig(
     uploadSizeLimitBytes: Int64? = nil,
     maxDecisionsPerSecond: Double? = nil,
     consoleLogs: Bool = false,
-    delaySeconds: Int64 = 1
+    delaySeconds: Int64 = 1,
+    trigger: OPA.TriggerMode? = nil
 ) throws -> OPA.DecisionLogsConfig {
     let reporting = try OPA.ReportingConfig(
         bufferType: bufferType,
@@ -48,14 +50,16 @@ func makeDecisionLogsConfig(
         uploadSizeLimitBytes: uploadSizeLimitBytes,
         minDelaySeconds: delaySeconds,
         maxDelaySeconds: delaySeconds,
-        maxDecisionsPerSecond: maxDecisionsPerSecond)
+        maxDecisionsPerSecond: maxDecisionsPerSecond,
+        trigger: trigger)
     return try OPA.DecisionLogsConfig(
-        service: service, reporting: reporting, consoleLogs: consoleLogs, resource: defaultResourcePath)
+        plugin: plugin, service: service, reporting: reporting, consoleLogs: consoleLogs,
+        resource: defaultResourcePath)
 }
 
 /// An uploader to `url`. The default URL is never connected to, for
 /// `encodeChunks` alone.
-private func makeUploader(
+func makeUploader(
     limit: Int64, url: String = "http://127.0.0.1:9", httpClientConfig: OPA.HTTPClientConfigSource? = nil,
     responseHeaderTimeoutSeconds: Int64? = nil
 ) throws -> OPA.DecisionLogUploader {
@@ -68,7 +72,7 @@ private func makeUploader(
 
 /// An upload size limit that fits two of `events` per chunk (sized by the
 /// first two), checked to split them into `split`, consecutive pairs by default.
-private func twoPerChunkLimit(_ events: [OPA.DecisionLogEvent], split: [[Int]]? = nil) throws -> Int64 {
+func twoPerChunkLimit(_ events: [OPA.DecisionLogEvent], split: [[Int]]? = nil) throws -> Int64 {
     let pair = try makeUploader(limit: maxUploadSizeLimitBytes).encodeChunks(Array(events[0..<2]))
     let limit = Int64(pair[0].body.count)
     let chunks = try makeUploader(limit: limit).encodeChunks(events)
@@ -165,42 +169,18 @@ struct DecisionLogUploaderTests {
 
     // MARK: Response timeouts
 
-    @Test("an upload to a server that never responds fails at response_header_timeout_seconds")
-    func testStalledUploadTimesOut() async throws {
+    /// The server holds back the response head, or sends one body byte and stalls.
+    @Test(
+        "an upload whose response stalls fails at response_header_timeout_seconds, leaving its events unsent",
+        arguments: [false, true])
+    func testStalledResponseFails(stalledBody: Bool) async throws {
         let server = try await TestLogIngestServer.start()
         defer { Task { try? await server.shutdown() } }
-        server.setResponseDelay(.seconds(60))
-        let uploader = try makeUploader(
-            limit: defaultUploadSizeLimitBytes, url: server.baseURL, responseHeaderTimeoutSeconds: 1)
-
-        let start = ContinuousClock.now
-        await #expect(throws: HTTPClientError.deadlineExceeded) {
-            try await uploader.upload([makeTestEvent("x")])
+        if stalledBody {
+            server.setBodyTrickle((chunks: 2, interval: .seconds(30)))
+        } else {
+            server.setResponseDelay(.seconds(60))
         }
-        #expect(ContinuousClock.now - start < .seconds(5))
-        #expect(server.uploadCount == 1)
-    }
-
-    @Test("a steady response body that outlasts the header timeout still succeeds")
-    func testSlowBodyOutlastsHeaderTimeout() async throws {
-        let server = try await TestLogIngestServer.start()
-        defer { Task { try? await server.shutdown() } }
-        // Ten 200ms gaps against a 1s timeout, for 2s in total.
-        server.setBodyTrickle((chunks: 11, interval: .milliseconds(200)))
-        let uploader = try makeUploader(
-            limit: defaultUploadSizeLimitBytes, url: server.baseURL, responseHeaderTimeoutSeconds: 1)
-
-        let start = ContinuousClock.now
-        try await uploader.upload([makeTestEvent("x")])
-        #expect(ContinuousClock.now - start >= .seconds(2))
-        #expect(server.events.map(\.decisionID) == ["x"])
-    }
-
-    @Test("an upload whose response body stalls fails at the header timeout, leaving its events unsent")
-    func testStalledBodyFailsAtIdleTimeout() async throws {
-        let server = try await TestLogIngestServer.start()
-        defer { Task { try? await server.shutdown() } }
-        server.setBodyTrickle((chunks: 2, interval: .seconds(30)))
         let uploader = try makeUploader(
             limit: defaultUploadSizeLimitBytes, url: server.baseURL, responseHeaderTimeoutSeconds: 1)
         let events = (0..<3).map { makeTestEvent("s\($0)") }
@@ -210,11 +190,30 @@ struct DecisionLogUploaderTests {
             try await uploader.uploadReportingUnsent(events)
             Issue.record("the upload should fail")
         } catch {
-            #expect((error.underlying as? ResponseBodyIdleTimeoutError)?.timeout == .seconds(1))
+            if stalledBody {
+                #expect((error.underlying as? ResponseBodyIdleTimeoutError)?.timeout == .seconds(1))
+            } else {
+                #expect(error.underlying as? HTTPClientError == .deadlineExceeded)
+            }
             #expect(error.unsent == [0, 1, 2])
         }
         #expect(ContinuousClock.now - start < .seconds(5))
         #expect(server.uploadCount == 1)
+    }
+
+    @Test("a steady response body that outlasts the header timeout still succeeds")
+    func testSlowBodyOutlastsHeaderTimeout() async throws {
+        let server = try await TestLogIngestServer.start()
+        defer { Task { try? await server.shutdown() } }
+        // Six 200ms gaps against a 1s timeout, for 1.2s in total.
+        server.setBodyTrickle((chunks: 7, interval: .milliseconds(200)))
+        let uploader = try makeUploader(
+            limit: defaultUploadSizeLimitBytes, url: server.baseURL, responseHeaderTimeoutSeconds: 1)
+
+        let start = ContinuousClock.now
+        try await uploader.upload([makeTestEvent("x")])
+        #expect(ContinuousClock.now - start >= .milliseconds(1200))
+        #expect(server.events.map(\.decisionID) == ["x"])
     }
 
     /// Expects `chunks` to carry the `expected` indices into `events`, and their
@@ -299,7 +298,7 @@ struct DecisionLogEventErrorTests {
         }
     }
 
-    @Test("an error is coded as an object for uploads and as text on the console")
+    @Test("an error is coded as an object, for uploads and drop/mask policy input, and as text on the console")
     func testEncoding() throws {
         let event = OPA.DecisionLogEvent(
             decisionID: "e", timestamp: Date(), error: .init(code: "eval_cancel_error", message: "m"))
@@ -307,6 +306,12 @@ struct DecisionLogEventErrorTests {
         let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(object["error"] as? [String: String] == ["code": "eval_cancel_error", "message": "m"])
         #expect(try JSONDecoder().decode(OPA.DecisionLogEvent.self, from: data).error == event.error)
+
+        guard case .object(let input) = try OPA.Runtime.policyInput(from: event) else {
+            Issue.record("policy input is not an object")
+            return
+        }
+        #expect(input[.string("error")] == ["code": "eval_cancel_error", "message": "m"])
 
         let console = try OPA.DecisionLogEvent.consoleEncoder.encode(event)
         let line = try #require(try JSONSerialization.jsonObject(with: console) as? [String: Any])
@@ -373,7 +378,9 @@ struct DecisionLogEventTimestampTests {
         #expect(throws: EncodingError.self) { try OPA.DecisionLogEvent.jsonEncoder.encode(event) }
     }
 
-    @Test("an encoded event's timestamp round-trips within a microsecond")
+    @Test(
+        "an encoded event's timestamp round-trips within a microsecond, and drop/mask policy input carries the same string"
+    )
     func testEventRoundTrip() throws {
         let date = Date(timeIntervalSinceReferenceDate: tsBase + 0.123456)
         let event = OPA.DecisionLogEvent(decisionID: "rt", timestamp: date)
@@ -384,5 +391,11 @@ struct DecisionLogEventTimestampTests {
 
         let decoded = try JSONDecoder().decode(OPA.DecisionLogEvent.self, from: data)
         #expect(abs(decoded.timestamp.timeIntervalSince(date)) < 1e-6)
+
+        guard case .object(let input) = try OPA.Runtime.policyInput(from: event) else {
+            Issue.record("policy input is not an object")
+            return
+        }
+        #expect(input[.string("timestamp")] == .string("2026-11-02T20:15:03.123456Z"))
     }
 }

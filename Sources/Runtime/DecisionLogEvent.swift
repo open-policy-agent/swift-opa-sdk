@@ -1,5 +1,4 @@
 import AST
-import Config
 import Foundation
 import Rego
 
@@ -12,8 +11,11 @@ extension OPA {
     /// (`labels`, bundle revisions, timestamp, and any masking that was
     /// applied).
     ///
-    /// Events are built in ``OPA/Runtime/decision(_:input:decisionID:)`` after a
-    /// decision is evaluated (or fails), and run through the drop/mask policies.
+    /// Events are built in ``OPA/Runtime/decision(_:input:decisionID:)`` after
+    /// a decision is evaluated (or fails), and run through the drop/mask
+    /// policies. The decision log pipeline then sends each one to the console,
+    /// the upload buffer and the plugin ``DecisionLogger`` sink specified in
+    /// its config.
     ///
     /// ## v1 scope
     ///

@@ -39,9 +39,16 @@ extension OPA {
         /// Picks a random inter-poll delay (jitter) within the configured
         /// window, falling back to the ``OPA/PollingConfig`` defaults.
         public static func nextDelaySeconds(_ polling: OPA.PollingConfig?) -> Int64 {
-            let lower = polling?.minDelaySeconds ?? OPA.PollingConfig.defaultMinDelaySeconds
-            let upper = polling?.maxDelaySeconds ?? OPA.PollingConfig.defaultMaxDelaySeconds
-            return Int64.random(in: lower...upper)
+            randomDelaySeconds(
+                min: polling?.minDelaySeconds ?? OPA.PollingConfig.defaultMinDelaySeconds,
+                max: polling?.maxDelaySeconds ?? OPA.PollingConfig.defaultMaxDelaySeconds)
+        }
+
+        /// Picks a random delay between `min` and `max` seconds. We treat a
+        /// negative bound as 0, and a `max` below `min` as `min`.
+        static func randomDelaySeconds(min: Int64, max: Int64) -> Int64 {
+            let lower = Swift.max(0, min)
+            return Int64.random(in: lower...Swift.max(lower, max))
         }
 
         /// Drives a bundle loader's polling loop over an exclusively-held loader

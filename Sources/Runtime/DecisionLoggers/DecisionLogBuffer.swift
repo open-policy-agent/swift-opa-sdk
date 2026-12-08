@@ -1,4 +1,3 @@
-import Config
 import DequeModule
 import Foundation
 import Logging
@@ -27,7 +26,7 @@ extension OPA {
     ///
     /// `append(_:)` may be called concurrently from any number of tasks.
     /// `takeBatch()`/`restore(_:)` are only ever called by an upload, and
-    /// `prepend(contentsOf:)`/`retire()` when a reconfigure moves events
+    /// `prepend(_:)`/`retire()` when a migration moves events
     /// between buffers. Nothing is logged while the lock is held, so a slow
     /// log handler can't stall producers.
     final class DecisionLogBuffer: Sendable {
@@ -107,37 +106,34 @@ extension OPA {
 
         /// Admits events carried over from a retired buffer ahead of everything
         /// buffered, bypassing the rate limiter and evicting the oldest on
-        /// overflow. Returns `false`, admitting nothing, if this buffer is retired.
-        func prepend(contentsOf events: [OPA.DecisionLogEvent]) -> Bool {
-            guard !state.withLock({ $0.retired }) else { return false }
-            let batch = Batch(events.lazy.map { StoredEvent(event: $0, bytes: self.measure($0)) })
-            return admitAhead(batch, evict: evictFromOldest)
+        /// overflow. We keep each event's measured size, and measure only the
+        /// events the retired buffer didn't. This buffer must not be retired.
+        func prepend(_ batch: Batch) {
+            let carried = Batch(batch.lazy.map { StoredEvent(event: $0.event, bytes: self.size(of: $0)) })
+            admitAhead(carried, evict: evictFromOldest)
         }
 
         /// Takes everything buffered and refuses all later events, atomically.
-        func retire() -> [OPA.DecisionLogEvent] {
-            events(in: takeAll(retiring: true))
-        }
+        func retire() -> Batch { takeAll(retiring: true) }
 
         /// Removes and returns everything currently buffered.
         func takeBatch() -> Batch { takeAll(retiring: false) }
 
         func events(in batch: Batch) -> [OPA.DecisionLogEvent] { batch.map(\.event) }
 
-        /// Re-admits `batch` ahead of anything newer, dropping the newest events
-        /// if that would exceed the bound. Returns nil once the batch is back in
-        /// the buffer.
-        ///
-        /// If a migration has already retired this buffer, we don't re-admit the
-        /// batch, and return its events instead. The caller then moves them to
-        /// whatever replaced this buffer.
-        func restore(_ batch: Batch) -> [OPA.DecisionLogEvent]? {
-            admitAhead(batch, evict: evictFromNewest) ? nil : events(in: batch)
+        /// Re-admits `batch` ahead of everything buffered, dropping the newest
+        /// events if that would exceed the bound. When two uploads fail, the batch
+        /// restored last goes first, even if it's newer. This buffer must not
+        /// be retired.
+        func restore(_ batch: Batch) {
+            admitAhead(batch, evict: evictFromNewest)
         }
 
         var isEmpty: Bool { state.withLock { $0.events.isEmpty } }
         var count: Int { state.withLock { $0.events.count } }
+        /// The events dropped by the bound or rate limit so far. For tests and diagnostics.
         var droppedCount: Int { state.withLock { $0.dropped } }
+        /// The serialized size of the buffered events. For tests and diagnostics.
         var bufferedBytes: Int { state.withLock { $0.totalBytes } }
 
         // MARK: - Private
@@ -154,8 +150,8 @@ extension OPA {
         }
 
         /// Puts `batch` ahead of everything buffered, then restores the bound
-        /// with `evict`. Returns `false`, admitting nothing, if retired.
-        private func admitAhead(_ batch: Batch, evict: (inout State) -> Int) -> Bool {
+        /// with `evict`. A retired buffer drops `batch` with a warning.
+        private func admitAhead(_ batch: Batch, evict: (inout State) -> Int) {
             let bytes = batch.reduce(0) { $0 + $1.bytes }
             let evicted = state.withLock { state -> Int? in
                 guard !state.retired else { return nil }
@@ -167,9 +163,12 @@ extension OPA {
                 state.totalBytes += bytes
                 return evict(&state)
             }
-            guard let evicted else { return false }
+            guard let evicted else {
+                assertionFailure("a retired decision log buffer admitted events")
+                logger.warning("dropped \(batch.count) decision log event(s): their buffer was retired")
+                return
+            }
             reportBufferDrops(evicted)
-            return true
         }
 
         /// Evicts from the front (oldest) until the bound is satisfied, counting
@@ -221,12 +220,25 @@ extension OPA {
             return dropped
         }
 
+        /// Whether the policy bounds the buffered bytes, so events need measuring.
+        private var measures: Bool {
+            guard case .size(let maxBytes, _) = policy else { return false }
+            return maxBytes > 0
+        }
+
         /// Serialized size of `event`, or 0 when the policy doesn't measure
         /// (event mode, or an unlimited size buffer) so the number goes unused.
         /// Uses the upload encoder so the measured size tracks the uploaded size.
         private func measure(_ event: OPA.DecisionLogEvent) -> Int {
-            guard case .size(let maxBytes, _) = policy, maxBytes > 0 else { return 0 }
+            guard measures else { return 0 }
             return (try? OPA.DecisionLogEvent.jsonEncoder.encode(event).count) ?? 0
+        }
+
+        /// The size of an event carried over from another buffer. That buffer
+        /// left it at 0 when it didn't measure, so we measure it then.
+        private func size(of carried: StoredEvent) -> Int {
+            guard measures else { return 0 }
+            return carried.bytes > 0 ? carried.bytes : measure(carried.event)
         }
 
         /// Refills the token bucket for `max_decisions_per_second`: we add `rate`

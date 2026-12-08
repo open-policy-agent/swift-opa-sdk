@@ -8,7 +8,7 @@ extension OPA {
     /// This type tracks the latest downloaded version of each configured bundle,
     /// the enforced bundle set, and the last recorded fetch attempts for each.
     ///
-    /// Polls only update ``latest``. Activation (``activateLatest(in:prepare:logger:)``)
+    /// Polls only update ``latest``. Activation (``activateLatest(in:prepare:logger:onCommit:)``)
     /// prepares candidate bundle sets off-lock, and ``commit(_:policySet:now:)`` swaps
     /// the enforced bundle set when one prepares, so the last good bundles stay
     /// enforced when a new bundle version fails.

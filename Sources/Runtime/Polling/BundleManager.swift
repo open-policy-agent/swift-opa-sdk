@@ -42,6 +42,11 @@ extension OPA {
         private let httpClientCache: OPA.HTTPClientCache?
         private let sink: OPA.BundleUpdateSink
         private let onRemoved: (@Sendable (Set<String>) -> Void)?
+        /// Extra service names whose cached HTTP clients are retained on each
+        /// config, beyond the bundle/discovery services this manager derives
+        /// itself. We read them on each config, so a caller can keep clients
+        /// warm for services it owns out-of-band.
+        private let additionalRetainedServices: (@Sendable () -> Set<String>)?
         private let logger: Logger
         private let running = Mutex<[String: Running]>([:])
         /// Bundle names present in the last applied config. Tracked so a name
@@ -54,12 +59,14 @@ extension OPA {
             httpClientCache: OPA.HTTPClientCache?,
             sink: @escaping OPA.BundleUpdateSink,
             onRemoved: (@Sendable (Set<String>) -> Void)? = nil,
+            additionalRetainedServices: (@Sendable () -> Set<String>)? = nil,
             logger: Logger? = nil
         ) {
             self.factory = factory
             self.httpClientCache = httpClientCache
             self.sink = sink
             self.onRemoved = onRemoved
+            self.additionalRetainedServices = additionalRetainedServices
             self.logger = logger ?? Logger(label: "swift-opa.bundle-manager")
         }
 
@@ -132,6 +139,9 @@ extension OPA {
             var referencedServices = Set(config.bundles.values.map(\.service))
             if let discoveryService = config.discovery?.service {
                 referencedServices.insert(discoveryService)
+            }
+            if let additionalRetainedServices {
+                referencedServices.formUnion(additionalRetainedServices())
             }
             httpClientCache?.retainOnly(services: referencedServices)
 

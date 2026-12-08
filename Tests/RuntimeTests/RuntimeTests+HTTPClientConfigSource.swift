@@ -581,6 +581,32 @@ struct RuntimeHTTPClientConfigSourceTests {
             "the uploader must present the loader's configuration, not evict its client")
     }
 
+    /// A header timeout over AsyncHTTPClient's 90s default read timeout makes
+    /// the loader raise the read timeout, so the uploader has to raise it the
+    /// same way.
+    @Test(
+        "a bundle loader and decision log uploader on one service resolve configs that pool together",
+        arguments: [false, true])
+    func testLoaderAndUploaderResolveEquivalentConfigs(tlsProvider: Bool) async throws {
+        let configJSON = makeETagTestConfig(baseURL: "https://example.com", responseHeaderTimeoutSeconds: 120)
+        let source: OPA.HTTPClientConfigSource? =
+            tlsProvider ? .tls { _ in TLSConfiguration.makeClientConfiguration() } : nil
+        let loader = try makeRESTClientBundleLoader(configJSON: configJSON, httpClientConfig: source)
+        let uploader = try Self.makeUploader(configJSON: configJSON, httpClientConfig: source)
+
+        let builtIn = try await loader.resolveHTTPClient(longPollWaitSeconds: nil)
+        let uploaderConfig = try await uploader.resolveHTTPClientConfig()
+
+        #expect(builtIn.configuration.timeout.read == .seconds(120))
+        #expect(uploaderConfig.timeout.read == .seconds(120))
+
+        // The uploader's client for the service is the one the loader pooled.
+        let cache = OPA.HTTPClientCache()
+        let pooled = cache.client(pool: builtIn.pool, configuration: builtIn.configuration)
+        #expect(cache.client(service: "test-svc", configuration: uploaderConfig) === pooled)
+        await cache.shutdownAll()
+    }
+
     @Test("DecisionLogUploader with .tls and credentials.client_tls warns once, naming the ignored cert path")
     func testUploaderWarnsWhenTLSProviderOverridesClientTLS() async throws {
         let missing = "/tmp/nonexistent-\(UUID().uuidString)"

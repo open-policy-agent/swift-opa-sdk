@@ -172,6 +172,11 @@ extension OPA {
             }
         }
 
+        /// The services with a cached client. For tests and diagnostics.
+        var cachedServices: Set<String> {
+            entries.withLock { Set($0.keys.map(\.service)) }
+        }
+
         // MARK: - Eviction
 
         /// Evicts and shuts down the cached clients for the given services.

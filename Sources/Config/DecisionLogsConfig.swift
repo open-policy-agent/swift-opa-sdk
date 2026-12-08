@@ -438,10 +438,9 @@ extension OPA {
                 resolvedUploadLimit = requestedUploadLimit
             }
 
-            // Buffer-size fields are passed through unchanged. Their effective
-            // defaults (`defaultBufferSizeLimitEvents`, `defaultBufferSizeLimitBytes`)
-            // are applied at consumption time, keyed off the buffer type, so we do not
-            // set them here. `nil` means "unlimited / use the default".
+            // Buffer-size fields pass through unchanged, with nil meaning the
+            // default for the buffer type (`defaultBufferSizeLimitEvents` or
+            // `defaultBufferSizeLimitBytes`), which the consumer applies.
 
             let resolvedReporting = try ReportingConfig(
                 bufferType: reporting.bufferType,

@@ -28,7 +28,7 @@ extension OPA {
         ///
         /// Leading/trailing slashes are trimmed and a `data` prefix is added.
         /// An empty or `/`-only path yields `nil` (no policy configured).
-        public static func configPathToQuery(_ path: String) -> String? {
+        static func configPathToQuery(_ path: String) -> String? {
             let segments = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
             guard !segments.isEmpty else { return nil }
             return (["data"] + segments).joined(separator: "/")
@@ -38,7 +38,7 @@ extension OPA {
         /// into the OPA event path form `foo/bar`. Returns `nil` for the bare
         /// `data` root or a malformed query. Like the engine, the prefix must
         /// end at a separator, so `database/x` has no event path.
-        public static func queryToEventPath(_ query: String) -> String? {
+        static func queryToEventPath(_ query: String) -> String? {
             let prefix = "data"
             guard query.hasPrefix(prefix) else { return nil }
             let rest = query.dropFirst(prefix.count)
@@ -54,7 +54,7 @@ extension OPA {
         /// evaluating an entrypoint query. The SDK wraps entrypoint output as
         /// `{"result": <value>}`, so this returns that inner value. Returns
         /// `nil` when the result set is empty (undefined decision).
-        public static func decisionValue(from resultSet: Rego.ResultSet) -> AST.RegoValue? {
+        static func decisionValue(from resultSet: Rego.ResultSet) -> AST.RegoValue? {
             guard let first = resultSet.first else { return nil }
             if case .object(let o) = first, let v = o[.string("result")] {
                 return v
@@ -64,7 +64,7 @@ extension OPA {
 
         /// Interprets a drop policy's result set. The event is dropped only
         /// when the decision value is boolean `true`.
-        public static func shouldDrop(_ resultSet: Rego.ResultSet) -> Bool {
+        static func shouldDrop(_ resultSet: Rego.ResultSet) -> Bool {
             if case .boolean(true) = decisionValue(from: resultSet) {
                 return true
             }
@@ -82,14 +82,9 @@ extension OPA {
             }
 
             /// The operation to perform.
-            public var op: Op
+            var op: Op
             /// Parsed path segments (JSON-pointer form), e.g. `["input", "password"]`.
-            public var path: [String]
-
-            public init(op: Op, path: [String]) {
-                self.op = op
-                self.path = path
-            }
+            var path: [String]
         }
 
         /// Result of parsing a mask policy's decision value: the rules we could
@@ -100,13 +95,8 @@ extension OPA {
         /// an error and drop the event, since a rule the policy emitted to
         /// redact a field could not be applied.
         struct MaskRuleParse: Equatable, Sendable {
-            public var rules: [MaskRule]
-            public var malformed: Int
-
-            public init(rules: [MaskRule], malformed: Int) {
-                self.rules = rules
-                self.malformed = malformed
-            }
+            var rules: [MaskRule]
+            var malformed: Int
         }
 
         /// Parses the mask policy's decision value into a list of rules, also
@@ -121,7 +111,7 @@ extension OPA {
         /// A `nil` value (an undefined mask decision) yields no rules and no
         /// malformed count. A defined value that isn't a set/array of rules is
         /// itself malformed.
-        public static func parseMaskRulesReporting(from value: AST.RegoValue?) -> MaskRuleParse {
+        static func parseMaskRules(from value: AST.RegoValue?) -> MaskRuleParse {
             guard let value else { return MaskRuleParse(rules: [], malformed: 0) }
             let elements: [AST.RegoValue]
             switch value {
@@ -195,7 +185,7 @@ extension OPA {
         /// Applies the given mask rules to `event`, populating its `erased`
         /// and `masked` pointer lists. Rules target the event's top-level
         /// fields (`input`, `result`). Rules pointing elsewhere are ignored.
-        public static func apply(rules: [MaskRule], to event: inout DecisionLogEvent) {
+        static func apply(rules: [MaskRule], to event: inout DecisionLogEvent) {
             guard !rules.isEmpty else { return }
             var erased: [String] = []
             var masked: [String] = []

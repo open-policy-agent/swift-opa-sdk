@@ -10,25 +10,32 @@ extension OPA.BundleStore {
     typealias Prepare = @Sendable ([String: OPA.Bundle]) async throws -> OPA.PreparedPolicySet?
 
     /// Prepares and enforces the latest bundles in `store` until it has no
-    /// unhandled changes. Callers run one activation at a time.
+    /// unhandled changes, calling `onCommit` with each policy set we enforce.
+    /// Callers run one activation at a time.
     ///
     /// We only take the lock for short reads and writes, never across an `await`.
     /// Bundles only affect each other through overlapping roots, which
     /// ``nextAttempt()`` leaves out before we compile. So when a bundle set fails to
     /// prepare, one of its changed bundles is broken on its own. We find which by
     /// bisecting the changes, and hold those back until their next version.
-    static func activateLatest(in store: borrowing Mutex<Self>, prepare: Prepare, logger: Logger) async {
+    static func activateLatest(
+        in store: borrowing Mutex<Self>, prepare: Prepare, logger: Logger,
+        onCommit: (OPA.PreparedPolicySet?) -> Void = { _ in }
+    ) async {
         while let generation = store.withLock({ $0.pendingWork() }) {
-            await activate(in: store, prepare: prepare, logger: logger)
+            await activate(in: store, prepare: prepare, logger: logger, onCommit: onCommit)
             store.withLock { $0.settle(generation) }
         }
     }
 
     /// An activation pass over the latest bundles. We prepare each attempt from
     /// ``nextAttempt()``, rejecting the changes that fail, until one commits or
-    /// nothing is left to prepare. ``activateLatest(in:prepare:logger:)`` runs
-    /// another pass when new changes arrive during this one.
-    private static func activate(in store: borrowing Mutex<Self>, prepare: Prepare, logger: Logger) async {
+    /// nothing is left to prepare. ``activateLatest(in:prepare:logger:onCommit:)``
+    /// runs another pass when new changes arrive during this one.
+    private static func activate(
+        in store: borrowing Mutex<Self>, prepare: Prepare, logger: Logger,
+        onCommit: (OPA.PreparedPolicySet?) -> Void
+    ) async {
         // The versions that prepared without the other bundles in this pass.
         var preparedAlone: [String: UInt64] = [:]
         while true {
@@ -51,7 +58,7 @@ extension OPA.BundleStore {
                 failures = Dictionary(
                     uniqueKeysWithValues: changed.filter { !$0.value.bundle.planFiles.isEmpty }.map { ($0.key, error) })
             case .success(let policySet):
-                commit(attempt.candidate, policySet: policySet, in: store, logger: logger)
+                commit(attempt.candidate, policySet: policySet, in: store, logger: logger, onCommit: onCommit)
                 return
             case .failure(let error):
                 guard !changed.isEmpty else {
@@ -146,11 +153,11 @@ extension OPA.BundleStore {
     }
 
     /// Enforces a prepared candidate bundle set, swapping in its policy set under
-    /// the lock, and logs the outcome. We discard the result when one of its
-    /// bundles was removed while it was being prepared.
+    /// the lock, logs the outcome, and calls `onCommit`. We discard the result
+    /// when one of its bundles was removed while it was being prepared.
     private static func commit(
         _ candidate: CandidateBundleSet, policySet: OPA.PreparedPolicySet?, in store: borrowing Mutex<Self>,
-        logger: Logger
+        logger: Logger, onCommit: (OPA.PreparedPolicySet?) -> Void
     ) {
         let now = Date()
         guard store.withLock({ $0.commit(candidate, policySet: policySet, now: now) }) else {
@@ -165,6 +172,7 @@ extension OPA.BundleStore {
         } else {
             logger.info("Bundle(s) \(names) have no IR plans, waiting for a bundle with plans before activating.")
         }
+        onCommit(policySet)
     }
 
     /// Records that `version` of bundle `name` failed to activate, wrapping the

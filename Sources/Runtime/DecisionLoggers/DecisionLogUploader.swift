@@ -16,11 +16,11 @@ extension OPA {
     ///   ``OPA/HTTPClientCache``, or a one-off client when there's no cache.
     struct DecisionLogUploader: Sendable {
         private let service: OPA.ServiceConfig
-        private let serviceName: String
+        let serviceName: String
         private let uploadURL: URL
         private let uploadSizeLimitBytes: Int
         private let httpClientConfigSource: OPA.HTTPClientConfigSource?
-        private let httpClientCache: OPA.HTTPClientCache?
+        private var httpClientCache: OPA.HTTPClientCache?
         private let logger: Logger
         private let credentialLoader: CredentialLoader
 
@@ -63,10 +63,20 @@ extension OPA {
                 logger: logger)
         }
 
+        /// A copy that draws its HTTP clients from `cache`, sharing this
+        /// uploader's credential loaders.
+        func drawingClients(from cache: OPA.HTTPClientCache?) -> Self {
+            var copy = self
+            copy.httpClientCache = cache
+            return copy
+        }
+
         /// Uploads `events` in gzip chunks within the size limit, dropping events
         /// that fail to encode. Throws if compression, HTTP client config
         /// resolution, or a POST fails (chunks before a failed POST were
         /// accepted, so re-buffering every event resends them).
+        ///
+        /// The pump uses ``uploadReportingUnsent(_:)``, and this exists for tests.
         func upload(_ events: [OPA.DecisionLogEvent]) async throws {
             do {
                 try await uploadReportingUnsent(events)
@@ -101,9 +111,7 @@ extension OPA {
             do {
                 // Resolved per upload, so rotating providers and client-TLS certs are
                 // picked up.
-                let httpClientConfig = try await OPA.HTTPClientConfigSource.resolve(
-                    self.httpClientConfigSource, clientTLS: self.clientTLSLoader,
-                    service: OPA.ServiceInfo(name: self.serviceName, config: self.service))
+                let httpClientConfig = try await resolveHTTPClientConfig()
                 for chunk in chunks {
                     try Task.checkCancellation()
                     try await post(chunk.body, httpClientConfig: httpClientConfig)
@@ -196,6 +204,14 @@ extension OPA {
         }
 
         // MARK: - HTTP
+
+        /// The client configuration for one upload. It resolves like a regular
+        /// bundle fetch, so both share the service's pooled client.
+        func resolveHTTPClientConfig() async throws -> HTTPClient.Configuration {
+            try await OPA.HTTPClientConfigSource.resolve(
+                self.httpClientConfigSource, clientTLS: self.clientTLSLoader,
+                service: OPA.ServiceInfo(name: self.serviceName, config: self.service))
+        }
 
         private func post(_ body: Data, httpClientConfig: HTTPClient.Configuration) async throws {
             var request = HTTPClientRequest(url: self.uploadURL.absoluteString)

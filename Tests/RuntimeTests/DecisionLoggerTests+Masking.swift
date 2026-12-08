@@ -48,223 +48,95 @@ struct DecisionLogMaskingTests {
 
     // MARK: - Mask rule parsing
 
-    @Test("parseMaskRulesReporting accepts bare string pointers as remove rules")
-    func testParseBarePointer() {
-        let value: AST.RegoValue = ["/input/password"]
-        let rules = OPA.DecisionLogMaskDropPolicy.parseMaskRulesReporting(from: value).rules
-        #expect(rules == [.init(op: .remove, path: ["input", "password"])])
-    }
+    typealias Rule = OPA.DecisionLogMaskDropPolicy.MaskRule
 
-    @Test("parseMaskRulesReporting accepts object rules with op/path/value")
-    func testParseObjectRule() {
-        let value: AST.RegoValue = [
-            ["op": "upsert", "path": "/input/ssn", "value": "***"],
-            ["op": "remove", "path": "/result/secret"],
-        ]
-        let rules = OPA.DecisionLogMaskDropPolicy.parseMaskRulesReporting(from: value).rules
-        #expect(
-            rules == [
-                .init(op: .upsert("***"), path: ["input", "ssn"]),
-                .init(op: .remove, path: ["result", "secret"]),
-            ])
-    }
-
-    @Test("parseMaskRulesReporting accepts a set of rules and array-form paths")
-    func testParseSetAndArrayPath() {
-        let value: AST.RegoValue = .set([["op": "remove", "path": ["input", "a"]]])
-        let rules = OPA.DecisionLogMaskDropPolicy.parseMaskRulesReporting(from: value).rules
-        #expect(rules == [.init(op: .remove, path: ["input", "a"])])
-    }
-
-    // MARK: - Malformed-rule reporting (drives fail-closed masking)
-
-    @Test("parseMaskRulesReporting reports no malformed rules for well-formed input")
-    func testReportingClean() {
-        let value: AST.RegoValue = [
-            ["op": "upsert", "path": "/input/ssn", "value": "***"],
-            "/result/secret",
-        ]
-        let parsed = OPA.DecisionLogMaskDropPolicy.parseMaskRulesReporting(from: value)
-        #expect(parsed.malformed == 0)
-        #expect(parsed.rules.count == 2)
-    }
-
-    @Test("parseMaskRulesReporting defaults missing op to remove and counts each malformed rule")
-    func testReportingDefaultsAndCountsMalformed() {
-        let value: AST.RegoValue = [
-            ["path": "/input/x"],  // no op -> remove
-            ["op": "remove"],  // malformed: no path
-            42,  // malformed: not a rule
-            "",  // malformed: empty pointer
-        ]
-        let parsed = OPA.DecisionLogMaskDropPolicy.parseMaskRulesReporting(from: value)
-        #expect(parsed.rules == [.init(op: .remove, path: ["input", "x"])])
-        #expect(parsed.malformed == 3)
-    }
-
-    @Test("parseMaskRulesReporting treats a defined non-collection value as malformed")
-    func testReportingNonCollection() {
-        // A mask policy that returns a scalar (not a set/array of rules) can't be
-        // applied, so fail-closed callers must drop the event.
-        let parsed = OPA.DecisionLogMaskDropPolicy.parseMaskRulesReporting(from: .boolean(true))
-        #expect(parsed.rules.isEmpty)
-        #expect(parsed.malformed == 1)
-    }
-
-    @Test("parseMaskRulesReporting reports nothing for an undefined (nil) decision")
-    func testReportingNilIsClean() {
-        // An undefined mask decision is the no-policy case, not an error.
-        let parsed = OPA.DecisionLogMaskDropPolicy.parseMaskRulesReporting(from: nil)
-        #expect(parsed.rules.isEmpty)
-        #expect(parsed.malformed == 0)
+    @Test(
+        "parseMaskRules reads pointers and op/path/value objects from an array or set, counting each malformed rule",
+        arguments: [
+            (["/input/password"], [Rule(op: .remove, path: ["input", "password"])], 0),
+            (
+                [["op": "upsert", "path": "/input/ssn", "value": "***"], ["op": "remove", "path": "/result/secret"]],
+                [Rule(op: .upsert("***"), path: ["input", "ssn"]), Rule(op: .remove, path: ["result", "secret"])], 0
+            ),
+            // A set of rules, with an array-form path.
+            (.set([["op": "remove", "path": ["input", "a"]]]), [Rule(op: .remove, path: ["input", "a"])], 0),
+            // A missing op means remove. A rule with no path, a non-rule and an empty pointer are malformed.
+            ([["path": "/input/x"], ["op": "remove"], 42, ""], [Rule(op: .remove, path: ["input", "x"])], 3),
+            // A defined non-collection value can't be applied, so fail-closed callers drop the event.
+            (.boolean(true), [], 1),
+            // An undefined mask decision is the no-policy case, not an error.
+            (nil, [], 0),
+        ] as [(AST.RegoValue?, [Rule], Int)])
+    func testParseMaskRules(value: AST.RegoValue?, rules: [Rule], malformed: Int) {
+        let parsed = OPA.DecisionLogMaskDropPolicy.parseMaskRules(from: value)
+        #expect(parsed.rules == rules)
+        #expect(parsed.malformed == malformed)
     }
 
     // MARK: - Applying rules
 
-    @Test("apply removes and upserts within input/result, tracking erased/masked")
+    @Test("apply removes and upserts within input/result, creating missing keys, and records erased/masked")
     func testApply() {
         var event = OPA.DecisionLogEvent(
             decisionID: "d1",
             input: ["password": "hunter2", "user": "alice"],
-            result: ["allowed": true, "secret": "xyz"],
+            result: ["allowed": true, "secret": "xyz", "user": ["ssn": "123-45-6789", "name": "alice"]],
             timestamp: .init(timeIntervalSince1970: 0))
 
-        let rules: [OPA.DecisionLogMaskDropPolicy.MaskRule] = [
+        let rules: [Rule] = [
             .init(op: .remove, path: ["input", "password"]),
             .init(op: .upsert("***"), path: ["result", "secret"]),
+            .init(op: .upsert("***"), path: ["result", "user", "ssn"]),
+            .init(op: .upsert("ok"), path: ["result", "reason"]),
+            .init(op: .upsert("***"), path: ["input", "a", "b"]),
         ]
         OPA.DecisionLogMaskDropPolicy.apply(rules: rules, to: &event)
 
-        #expect(event.input == ["user": "alice"])
-        #expect(event.result == ["allowed": true, "secret": "***"])
+        #expect(event.input == ["user": "alice", "a": ["b": "***"]])
+        // Only the addressed leaf is overwritten, so the sibling `name` survives.
+        #expect(
+            event.result == [
+                "allowed": true, "secret": "***", "user": ["ssn": "***", "name": "alice"], "reason": "ok",
+            ])
         #expect(event.erased == ["/input/password"])
-        #expect(event.masked == ["/result/secret"])
+        #expect(event.masked == ["/result/secret", "/result/user/ssn", "/result/reason", "/input/a/b"])
     }
 
-    @Test("apply ignores rules targeting unknown roots")
-    func testApplyUnknownRoot() {
+    /// The event's `input` is `{"a": 1, "keep": "me"}`, and its `result` is 1.
+    @Test(
+        "a rule that can't apply leaves the event unchanged, and records nothing",
+        arguments: [
+            Rule(op: .remove, path: ["nonexistent", "x"]),
+            Rule(op: .remove, path: ["input", "missing"]),
+            // A nested upsert into a scalar field would clobber its value.
+            Rule(op: .upsert("***"), path: ["result", "x"]),
+            // Like OPA, we don't pave over a present scalar intermediate.
+            Rule(op: .upsert("***"), path: ["input", "a", "b"]),
+        ])
+    func testRuleLeavesEventUnchanged(rule: Rule) {
         var event = OPA.DecisionLogEvent(
-            decisionID: "d1",
-            input: ["a": 1],
-            timestamp: .init(timeIntervalSince1970: 0))
-        OPA.DecisionLogMaskDropPolicy.apply(
-            rules: [.init(op: .remove, path: ["nonexistent", "x"])], to: &event)
-        #expect(event.input == ["a": 1])
-        #expect(event.erased == nil)
-    }
-
-    @Test("remove of an absent nested path is not recorded in erased")
-    func testRemoveAbsentNotRecorded() {
-        var event = OPA.DecisionLogEvent(
-            decisionID: "d1",
-            input: ["user": "alice"],
-            timestamp: .init(timeIntervalSince1970: 0))
-        // The `input` field exists but has no `missing` key, so nothing changes
-        // and the pointer must not appear in `erased` (misleading audit trail).
-        OPA.DecisionLogMaskDropPolicy.apply(
-            rules: [.init(op: .remove, path: ["input", "missing"])], to: &event)
-        #expect(event.input == ["user": "alice"])
-        #expect(event.erased == nil)
-    }
-
-    @Test("upsert overwrites an existing scalar leaf, nested and shallow")
-    func testUpsertOverwritesExistingLeaf() {
-        var event = OPA.DecisionLogEvent(
-            decisionID: "d1",
-            input: ["password": "hunter2"],
-            result: ["user": ["ssn": "123-45-6789", "name": "alice"]],
-            timestamp: .init(timeIntervalSince1970: 0))
-
-        OPA.DecisionLogMaskDropPolicy.apply(
-            rules: [
-                .init(op: .upsert("***"), path: ["input", "password"]),
-                .init(op: .upsert("***"), path: ["result", "user", "ssn"]),
-            ], to: &event)
-
-        #expect(event.input == ["password": "***"])
-        // The sibling `name` survives. Only the addressed leaf is overwritten.
-        #expect(event.result == ["user": ["ssn": "***", "name": "alice"]])
-        #expect(Set(event.masked ?? []) == ["/input/password", "/result/user/ssn"])
-    }
-
-    @Test("upsert replaces an existing object value wholesale, not a deep merge")
-    func testUpsertReplacesObjectWholesale() {
-        var event = OPA.DecisionLogEvent(
-            decisionID: "d1",
-            result: ["user": ["ssn": "123", "name": "alice"]],
-            timestamp: .init(timeIntervalSince1970: 0))
-        // Overwriting /result/user with a new object must drop the old keys
-        // (`name`), matching OPA's "if the field exists it is overwritten".
-        OPA.DecisionLogMaskDropPolicy.apply(
-            rules: [.init(op: .upsert(["ssn": "***"]), path: ["result", "user"])],
-            to: &event)
-        #expect(event.result == ["user": ["ssn": "***"]])
-    }
-
-    @Test("upsert adds a missing key when the parent is an object")
-    func testUpsertAddsMissingKey() {
-        var event = OPA.DecisionLogEvent(
-            decisionID: "d1",
-            result: ["allowed": true],
-            timestamp: .init(timeIntervalSince1970: 0))
-        OPA.DecisionLogMaskDropPolicy.apply(
-            rules: [.init(op: .upsert("ok"), path: ["result", "reason"])], to: &event)
-        #expect(event.result == ["allowed": true, "reason": "ok"])
-        #expect(event.masked == ["/result/reason"])
-    }
-
-    @Test("upsert of the whole field overwrites even a scalar value")
-    func testUpsertWholeFieldOverwritesScalar() {
-        var event = OPA.DecisionLogEvent(
-            decisionID: "d1",
-            result: 1,
-            timestamp: .init(timeIntervalSince1970: 0))
-        // rest is empty, so the entire `result` is replaced regardless of type.
-        OPA.DecisionLogMaskDropPolicy.apply(
-            rules: [.init(op: .upsert("***"), path: ["result"])], to: &event)
-        #expect(event.result == "***")
-        #expect(event.masked == ["/result"])
-    }
-
-    @Test("upsert into a scalar field is refused, leaving the value intact")
-    func testUpsertIntoScalarRefused() {
-        var event = OPA.DecisionLogEvent(
-            decisionID: "d1",
-            result: 1,
-            timestamp: .init(timeIntervalSince1970: 0))
-        // Upserting a nested path into a scalar `result` would clobber the `1`
-        // with `{"x": "***"}`. The rule is refused, keeping the real result.
-        OPA.DecisionLogMaskDropPolicy.apply(
-            rules: [.init(op: .upsert("***"), path: ["result", "x"])], to: &event)
-        #expect(event.result == 1)
-        #expect(event.masked == nil)
-    }
-
-    @Test("upsert blocks on a present scalar intermediate, leaving it intact")
-    func testUpsertBlocksOnScalarIntermediate() {
-        var event = OPA.DecisionLogEvent(
-            decisionID: "d1",
-            input: ["a": 1, "keep": "me"],
-            timestamp: .init(timeIntervalSince1970: 0))
-        // `a` is a present scalar intermediate for path /input/a/b. Per OPA the
-        // whole operation is blocked: `a` must not be paved over into an object,
-        // and no part of the event changes.
-        OPA.DecisionLogMaskDropPolicy.apply(
-            rules: [.init(op: .upsert("***"), path: ["input", "a", "b"])], to: &event)
+            decisionID: "d1", input: ["a": 1, "keep": "me"], result: 1, timestamp: .init(timeIntervalSince1970: 0))
+        OPA.DecisionLogMaskDropPolicy.apply(rules: [rule], to: &event)
         #expect(event.input == ["a": 1, "keep": "me"])
+        #expect(event.result == 1)
+        #expect(event.erased == nil)
         #expect(event.masked == nil)
     }
 
-    @Test("upsert creates missing object intermediates down to the final key")
-    func testUpsertCreatesMissingIntermediates() {
-        var event = OPA.DecisionLogEvent(
-            decisionID: "d1",
-            input: ["existing": true],
-            timestamp: .init(timeIntervalSince1970: 0))
-        OPA.DecisionLogMaskDropPolicy.apply(
-            rules: [.init(op: .upsert("***"), path: ["input", "a", "b", "c"])], to: &event)
-        #expect(event.input == ["existing": true, "a": ["b": ["c": "***"]]])
-        #expect(event.masked == ["/input/a/b/c"])
+    /// Like OPA, we overwrite an existing field rather than merge into it.
+    @Test(
+        "upsert replaces the addressed value whole, even an object or a scalar",
+        arguments: [
+            (["user": ["ssn": "123", "name": "alice"]], ["result", "user"], ["ssn": "***"], ["user": ["ssn": "***"]]),
+            (1, ["result"], "***", "***"),
+        ] as [(AST.RegoValue, [String], AST.RegoValue, AST.RegoValue)])
+    func testUpsertReplacesWhole(
+        result: AST.RegoValue, path: [String], value: AST.RegoValue, expected: AST.RegoValue
+    ) {
+        var event = OPA.DecisionLogEvent(decisionID: "d1", result: result, timestamp: .init(timeIntervalSince1970: 0))
+        OPA.DecisionLogMaskDropPolicy.apply(rules: [.init(op: .upsert(value), path: path)], to: &event)
+        #expect(event.result == expected)
+        #expect(event.masked == ["/" + path.joined(separator: "/")])
     }
 
     @Test(
@@ -284,7 +156,7 @@ struct DecisionLogMaskingTests {
             input: ["password": "hunter2", "user": "alice"],
             timestamp: .init(timeIntervalSince1970: 0))
         // A rule with no `value` key must still mask the field, not leave it in cleartext.
-        let parsed = OPA.DecisionLogMaskDropPolicy.parseMaskRulesReporting(
+        let parsed = OPA.DecisionLogMaskDropPolicy.parseMaskRules(
             from: [["op": "upsert", "path": .string(path)]])
         #expect(parsed.malformed == 0)
         OPA.DecisionLogMaskDropPolicy.apply(rules: parsed.rules, to: &event)
@@ -309,41 +181,22 @@ struct DecisionLogMaskingTests {
 
 @Suite("RegoValue.removing(at:)")
 struct RegoValueRemoveTests {
-    @Test("removes a nested key")
-    func testRemoveNested() {
-        let v: AST.RegoValue = ["a": ["b": 1, "c": 2]]
-        #expect(v.removing(at: ["a", "b"]) == ["a": ["c": 2]])
-    }
-
-    @Test("removing an absent path is a no-op")
-    func testRemoveAbsent() {
-        let v: AST.RegoValue = ["a": ["b": 1]]
-        #expect(v.removing(at: ["a", "z"]) == v)
-        #expect(v.removing(at: ["x", "y"]) == v)
-    }
-
-    @Test("removing the empty path resets to an empty object")
-    func testRemoveEmpty() {
-        let v: AST.RegoValue = ["a": 1]
-        #expect(v.removing(at: []) == .object([:]))
-    }
-
-    @Test("descending into a scalar is a no-op")
-    func testRemoveIntoScalar() {
-        let v: AST.RegoValue = ["a": 1]
-        #expect(v.removing(at: ["a", "b"]) == v)
-    }
-
-    @Test("removes an array element by index, compacting the array")
-    func testRemoveArrayElement() {
-        let v: AST.RegoValue = ["items": ["x", "y", "z"]]
-        #expect(v.removing(at: ["items", "1"]) == ["items": ["x", "z"]])
-    }
-
-    @Test("out-of-bounds or non-integer array index is a no-op")
-    func testRemoveArrayBadIndex() {
-        let v: AST.RegoValue = ["items": ["x", "y"]]
-        #expect(v.removing(at: ["items", "5"]) == v)
-        #expect(v.removing(at: ["items", "notint"]) == v)
+    @Test(
+        "removing(at:) removes a key or an array element, and leaves the value alone at an absent path",
+        arguments: [
+            (["a": ["b": 1, "c": 2]], ["a", "b"], ["a": ["c": 2]]),
+            (["a": ["b": 1]], ["a", "z"], ["a": ["b": 1]]),
+            (["a": ["b": 1]], ["x", "y"], ["a": ["b": 1]]),
+            // The empty path resets to an empty object.
+            (["a": 1], [], .object([:])),
+            // A path can't descend into a scalar.
+            (["a": 1], ["a", "b"], ["a": 1]),
+            // Removing an array element compacts the array.
+            (["items": ["x", "y", "z"]], ["items", "1"], ["items": ["x", "z"]]),
+            (["items": ["x", "y"]], ["items", "5"], ["items": ["x", "y"]]),
+            (["items": ["x", "y"]], ["items", "notint"], ["items": ["x", "y"]]),
+        ] as [(AST.RegoValue, [String], AST.RegoValue)])
+    func testRemoving(value: AST.RegoValue, path: [String], expected: AST.RegoValue) {
+        #expect(value.removing(at: path) == expected)
     }
 }

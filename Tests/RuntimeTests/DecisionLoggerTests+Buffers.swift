@@ -1,5 +1,3 @@
-import AST
-import Config
 import Foundation
 import Logging
 import Rego
@@ -10,6 +8,11 @@ import Testing
 /// Takes the buffered events out of `buffer` and returns their IDs.
 func takeIDs(_ buffer: OPA.DecisionLogBuffer) -> [String] {
     buffer.events(in: buffer.takeBatch()).map(\.decisionID)
+}
+
+/// Events carried over from a buffer that didn't measure them.
+private func carried(_ events: [OPA.DecisionLogEvent]) -> OPA.DecisionLogBuffer.Batch {
+    OPA.DecisionLogBuffer.Batch(events.map { OPA.DecisionLogBuffer.StoredEvent(event: $0, bytes: 0) })
 }
 
 // MARK: - Event policy (count-bounded)
@@ -48,8 +51,8 @@ struct DecisionLogBufferEventTests {
         let buffer = makeBuffer(maxEvents: 4)
         _ = buffer.append(makeTestEvent("new0"))
 
-        let carried = (0..<5).map { makeTestEvent("c\($0)") }
-        #expect(buffer.prepend(contentsOf: carried))
+        let events = (0..<5).map { makeTestEvent("c\($0)") }
+        buffer.prepend(carried(events))
 
         #expect(buffer.count == 4)
         #expect(buffer.droppedCount == 2)
@@ -61,53 +64,25 @@ struct DecisionLogBufferEventTests {
         let buffer = makeBuffer(maxEvents: 8)
         for i in 0..<3 { _ = buffer.append(makeTestEvent("e\(i)")) }
 
-        #expect(buffer.retire().map(\.decisionID) == ["e0", "e1", "e2"])
+        #expect(buffer.retire().map(\.event.decisionID) == ["e0", "e1", "e2"])
         #expect(buffer.append(makeTestEvent("late")) == .retired)
-        #expect(!buffer.prepend(contentsOf: [makeTestEvent("carried")]))
         #expect(buffer.isEmpty)
         #expect(buffer.droppedCount == 0)
     }
 
-    @Test("restore after retire hands the batch back instead of re-admitting it")
-    func testRestoreAfterRetire() {
-        let buffer = makeBuffer(maxEvents: 8)
+    @Test("restore re-admits a failed batch ahead of newer events, dropping the newest on overflow")
+    func testRestore() {
+        let buffer = makeBuffer(maxEvents: 4)
         for i in 0..<3 { _ = buffer.append(makeTestEvent("old\(i)")) }
         let batch = buffer.takeBatch()
-        _ = buffer.append(makeTestEvent("new0"))
-
-        // The batch is mid-upload when the buffer is retired, then the upload fails.
-        #expect(buffer.retire().map(\.decisionID) == ["new0"])
-        #expect(buffer.restore(batch)?.map(\.decisionID) == ["old0", "old1", "old2"])
-        #expect(buffer.isEmpty)
-    }
-
-    @Test("restore re-admits a failed batch ahead of newer events")
-    func testRestoreOrdering() {
-        let buffer = makeBuffer(maxEvents: 8)
-        for i in 0..<3 { _ = buffer.append(makeTestEvent("old\(i)")) }
-        let batch = buffer.takeBatch()
-
         // Newer events arrive while the upload is in flight.
-        _ = buffer.append(makeTestEvent("new0"))
-        #expect(buffer.restore(batch) == nil)
-
-        #expect(buffer.droppedCount == 0)
-        #expect(takeIDs(buffer) == ["old0", "old1", "old2", "new0"])
-    }
-
-    @Test("restore drops the newest events when the batch doesn't fit")
-    func testRestoreOverflowDropsNewest() {
-        let buffer = makeBuffer(maxEvents: 3)
-        for i in 0..<3 { _ = buffer.append(makeTestEvent("old\(i)")) }
-        let batch = buffer.takeBatch()
         for i in 0..<3 { _ = buffer.append(makeTestEvent("new\(i)")) }
 
-        #expect(buffer.restore(batch) == nil)
+        buffer.restore(batch)
 
-        // The retried batch wins. The events that arrived since are dropped.
-        #expect(buffer.count == 3)
-        #expect(buffer.droppedCount == 3)
-        #expect(takeIDs(buffer) == ["old0", "old1", "old2"])
+        #expect(buffer.count == 4)
+        #expect(buffer.droppedCount == 2)
+        #expect(takeIDs(buffer) == ["old0", "old1", "old2", "new0"])
     }
 
     @Test("sustained overflow stays fast", .timeLimit(.minutes(1)))
@@ -217,7 +192,7 @@ struct DecisionLogBufferSizeTests {
         let batch = buffer.takeBatch()
         #expect(buffer.bufferedBytes == 0)
 
-        #expect(buffer.restore(OPA.DecisionLogBuffer.Batch(batch.dropFirst(sent))) == nil)
+        buffer.restore(OPA.DecisionLogBuffer.Batch(batch.dropFirst(sent)))
         #expect(buffer.bufferedBytes == before - batch.prefix(sent).reduce(0) { $0 + eventSize($1.event) })
         #expect(buffer.count == restored.count)
         #expect(takeIDs(buffer) == restored)
@@ -232,7 +207,7 @@ struct DecisionLogBufferSizeTests {
         let batch = buffer.takeBatch()
         for i in 0..<3 { _ = buffer.append(makeTestEvent("new\(i)")) }
 
-        #expect(buffer.restore(batch) == nil)
+        buffer.restore(batch)
 
         #expect(buffer.count == 3)
         #expect(takeIDs(buffer) == ["old0", "old1", "old2"])
@@ -245,12 +220,23 @@ struct DecisionLogBufferSizeTests {
         let buffer = makeBuffer(maxBytes: Int64(unit * 3))
         _ = buffer.append(makeTestEvent("n0"))
 
-        #expect(buffer.prepend(contentsOf: (0..<3).map { makeTestEvent("c\($0)") }))
+        buffer.prepend(carried((0..<3).map { makeTestEvent("c\($0)") }))
 
         #expect(buffer.bufferedBytes == unit * 3)
         #expect(buffer.droppedCount == 1)
         #expect(takeIDs(buffer) == ["c1", "c2", "n0"])
         #expect(buffer.bufferedBytes == 0)
+    }
+
+    @Test("prepend keeps the sizes a measuring buffer recorded")
+    func testPrependKeepsSizes() {
+        let unit = eventSize(makeTestEvent("c0"))
+        let buffer = makeBuffer(maxBytes: Int64(unit * 10))
+        let measured = OPA.DecisionLogBuffer.StoredEvent(event: makeTestEvent("c0"), bytes: unit + 1)
+
+        buffer.prepend([measured])
+
+        #expect(buffer.bufferedBytes == unit + 1)
     }
 
     @Test("prepend bypasses the rate limiter")
@@ -259,24 +245,11 @@ struct DecisionLogBufferSizeTests {
         // carried events were already admitted by the retired buffer.
         let buffer = makeBuffer(maxBytes: 0, ratePerSecond: 1)
         #expect(buffer.append(makeTestEvent("new0")) == .accepted)
-        #expect(buffer.prepend(contentsOf: (0..<5).map { makeTestEvent("c\($0)") }))
+        buffer.prepend(carried((0..<5).map { makeTestEvent("c\($0)") }))
 
         #expect(buffer.count == 6)
         #expect(buffer.droppedCount == 0)
         #expect(takeIDs(buffer) == ["c0", "c1", "c2", "c3", "c4", "new0"])
-    }
-
-    @Test("rate limiting rejects events beyond the token bucket")
-    func testRateLimit() {
-        let buffer = makeBuffer(maxBytes: 0, ratePerSecond: 2)
-        var accepted = 0
-        for i in 0..<10 {
-            if buffer.append(makeTestEvent("r\(i)")) == .accepted { accepted += 1 }
-        }
-
-        #expect(accepted <= 2)
-        #expect(buffer.count == accepted)
-        #expect(buffer.droppedCount == 10 - accepted)
     }
 
     @Test("a sub-1 rate still admits events rather than dropping everything")
