@@ -3,57 +3,59 @@
 All notable changes to this project will be documented in this file. This
 project adheres to [Semantic Versioning](http://semver.org/).
 
-## Unreleased
+## 0.0.6
 
-This release updates the library to use `swift-opa`'s 0.0.12 `PreparedPolicySet` type, greatly simplifying how bundles are activated and how decisions are created.
-Bundles now follow OPA's "keep the last good bundles" behavior: a downloaded bundle only becomes active once it prepares successfully alongside the other active bundles.
-It also adds decision logging, following OPA's `decision_logs` configuration.
+This release updates the library to use `swift-opa`'s 0.0.12 `PreparedPolicySet` type, greatly simplifying how bundles are activated and how decisions are created (#71).
+It also adds decision logging, following OPA's `decision_logs` configuration (#73, #74), and a number of HTTP client improvements (#72).
+
+### Bundle Activation
+
+ - **Breaking:** Bundles only become active once the full bundle set prepares. A bundle that fails to prepare (an invalid plan, a root conflict with another bundle, a missing builtin) leaves the previously active bundles in place. Its bundle status will report an error (using the new `RuntimeError.Code.bundleActivationError` code) until a new version arrives, or for a bundle roots conflict, until the conflict is cleared.
+ - **Breaking:** A bundle set with no IR plans (no policy bundles, or only data bundles) is not active. Data bundles wait for a bundle with IR plans before activating. An update that would leave the active bundle set with no IR plans (for example, a policy bundle built without plans) is rejected, and the previous bundles stay active.
+ - **Breaking:** `decision()` throws `RuntimeError(code: .bundleUnpreparedError)` when no bundle set is active yet. It used to throw upstream's `RegoError(code: .noPlansFoundError)`.
+ - Decisions evaluate against one prepared policy set, instead of compiling the full bundle set whenever a new query was registered.
+ - A bundle update that only changes data reuses the compiled policies.
 
 ### Decision Logging
 
- - Each decision, including a failed one, is logged after the bundles' drop and mask policies (`drop_decision`, `mask_decision`) run. Events go to the console (`console`), an upload service (`service`), and a plugin `DecisionLogger` sink (`plugin`), independently, like OPA.
- - Plugin sinks implement the new `OPA.DecisionLogger` protocol, and are passed by name with the new `decisionLogPlugins:` argument of every `Runtime` initializer. A `decision_logs.plugin` needs both an injected sink and a `plugins.<name>` config entry.
- - Uploads support the `size` and `event` buffer types and the `reporting` limits. Events are buffered from init on, and uploaded while `run()` is active.
- - The new `shutdownGracePeriod:` argument of every `Runtime` initializer (`OPA.Runtime.defaultShutdownGracePeriod`, 10 seconds) bounds the decision log uploads when the last `run()` ends. The upload in flight finishes, then the final upload retries until the buffer is empty, and when the period ends, the Runtime cancels what's left. `.zero` cancels the upload in flight and skips the final upload.
- - Uploads size each gzip chunk from a running estimate of the compression ratio, so a chunk is usually compressed about once.
- - In `periodic` trigger mode (the default), uploads run on a timer between `min_delay_seconds` and `max_delay_seconds`. In `immediate` mode, each decision also starts one.
- - The upload service's `response_header_timeout_seconds` bounds each decision log upload like a bundle fetch: it caps the wait for response headers, and then each wait for the next response body chunk. Uploads share the service's pooled HTTP client with its bundle and discovery fetches.
- - The new `triggerDecisionLogUpload()` method uploads the buffered events at once, with or without an active `run()`, and throws `RuntimeError(code: .decisionLogUploadError)` when the upload fails. In `manual` trigger mode, the only other upload is the one final upload of a buffer that a config change replaces (a new upload service or buffer policy), like OPA. When the last `run()` ends, manual mode has no final upload, though the trigger and config change uploads already queued still finish within the grace period. So call it after the last decision until it succeeds before stopping the Runtime.
- - A boot config with an invalid `decision_logs` section makes the `Runtime` initializer throw. A discovered config with one is rejected whole, and the active config stays in place.
- - Events carry the labels `id` (the Runtime's `instanceID`) and `version` (`swift-opa-sdk-<version>`). Generated decision IDs and instance IDs are lowercase UUIDs, like OPA's.
- - With `console` set, each event is logged at info level with the message `Decision Log`, and with `type: openpolicyagent.org/decision_logs` and the event's JSON (`event`) as metadata.
+The Swift OPA SDK now supports OPA's [Decision Logging API](https://www.openpolicyagent.org/docs/management-decision-logs)!
 
-### Breaking Changes
+This support includes all the features one would expect, including masking and drop policies, and console logging.
+Support is also included for "custom decision logger plugins", although with somewhat different plumbing than OPA's architecture.
 
- - Bundles only become active once the full bundle set prepares. A bundle that fails to prepare (an invalid plan, a root conflict with another bundle, a missing builtin) leaves the previously active bundles in place. Its bundle status will report an error (using the new `RuntimeError.Code.bundleActivationError` code) until a new version arrives, or for a bundle roots conflict, until the conflict is cleared.
- - A bundle set with no IR plans (no policy bundles, or only data bundles) is not active. Data bundles wait for a bundle with IR plans before activating. An update that would leave the active bundle set with no IR plans (for example, a policy bundle built without plans) is rejected, and the previous bundles stay active.
- - `decision()` throws `RuntimeError(code: .bundleUnpreparedError)` when no bundle set is active yet. It used to throw upstream's `RegoError(code: .noPlansFoundError)`.
- - Discovery always evaluates `data.<decision>`, like OPA. A `discovery.decision` that starts with `data` is no longer special, so `data/x` now queries `data.data.x`.
- - `response_header_timeout_seconds` is now a per-request deadline for response headers (10 seconds by default, 0 or less disables it), and no longer sets the `client_tls` client's read timeout. Long polls get their long polling timeout on top. Unlike Go's `ResponseHeaderTimeout`, the deadline also covers waiting for a pooled connection, connecting, and redirects.
- - Long polls longer than AsyncHTTPClient's read timeout (90 seconds by default) now get their full wait time. With no `httpClientConfig` or a `.tls` source, we raise the read timeout to cover it. With a `.fixed` or `.configuration` source, set the `read` timeout above the long polling timeout yourself.
- - The `OPA.HTTPClientConfigSource` provider closures now take the service they configure a client for, as a new `OPA.ServiceInfo` (its `name` and `config`). A provider that doesn't vary by service can ignore it: `.tls { _ in ... }`.
- - Package: The minimum AsyncHTTPClient version is now 1.34.0, the first release with a comparable `dnsResolver`. To match its requirements, the package needs swift-nio 2.100.0 and swift-log 1.7.1. The package now needs Swift 6.2.3 or later (`swift-tools-version: 6.2.3`), since swift-log 1.17 and later don't build with Swift 6.2.0.
+Notable differences from OPA's decision logger include:
+ - `labels.version` reports `swift-opa-sdk-<version>` instead of just a raw version string like OPA uses.
+ - The `size` buffering scheme uses an exponential weighted moving average (EWMA) estimator for buffer packing, which performs radically better on many common workloads.
+
+### HTTP Timeouts and Polling
+
+ - **Breaking:** `response_header_timeout_seconds` is now a per-request deadline for response headers (10 seconds by default, 0 or less disables it), and no longer sets the `client_tls` client's read timeout. Long polls get their long polling timeout on top. Unlike Go's `ResponseHeaderTimeout`, the deadline also covers waiting for a pooled connection, connecting, and redirects.
+ - **Breaking:** Long polls longer than AsyncHTTPClient's read timeout (90 seconds by default) now get their full wait time. With no `httpClientConfig` or a `.tls` source, we raise the read timeout to cover it. With a `.fixed` or `.configuration` source, set the `read` timeout above the long polling timeout yourself.
+ - `response_header_timeout_seconds` also bounds each wait for the next response body chunk, so a bundle server that stalls mid-body fails the fetch with the new `ResponseBodyIdleTimeoutError`. The OAuth2 token request uses a fixed 10 second bound for both.
+ - Long-polling bundle and discovery loaders wait out the polling delay after a failed poll, like OPA, instead of retrying at once.
+
+### HTTP Clients
+
+ - **Breaking:** The `OPA.HTTPClientConfigSource` provider closures now take the service the client is intended for, as a new `OPA.ServiceInfo` (its `name` and `config`). A provider that doesn't vary by service can ignore it: `.tls { _ in ... }`.
+ - `OPA.HTTPClientConfigSource.resolve(_:clientTLS:service:)` is public, so custom `OPA.HTTPBundleLoader` types resolve client configurations, and share pooled clients, like the built-in loaders. Request bounds, and the longer `read` timeout a long poll needs, stay with the caller.
+ - The HTTP client cache also compares `dnsResolver` and `networkFrameworkWaitForConnectivity` when deciding whether a cached client matches a resolved configuration.
+ - HTTP clients now pool correctly for TLS configurations with unset PSK providers, instead of being rebuilt on every request.
+ - With several concurrent `run()` calls, only the last one to return shuts down the Runtime's cached HTTP clients (`HTTPClientCache.shutdownAll()`), after the final decision log upload.
+
+### Discovery
+
+ - **Breaking:** Discovery always evaluates `data.<decision>` now, just like OPA. `data/x` now queries `data.data.x`.
+ - Discovery compiles its bundle once per download, and re-evaluates it without recompiling on a 304 Not Modified.
 
 ### Deprecations
 
 The query registration API is deprecated, and the following methods are now no-ops: `addQuery`, `addQueries`, `removeQuery`, `removeQueries`, `queries`, and the `queries:` argument of the `Runtime` initializers.
 Queries no longer need registering, since every entrypoint is prepared once when a Runtime's bundles activate. These will be removed in a future release.
 
-### Additions
-
- - Runtime: `response_header_timeout_seconds` also bounds each wait for the next response body chunk, so a bundle server that stalls mid-body fails the fetch with the new `ResponseBodyIdleTimeoutError`. The OAuth2 token request uses a fixed 10 second bound for both.
- - Runtime: `OPA.HTTPClientConfigSource.resolve(_:clientTLS:service:)` is public, so custom `OPA.HTTPBundleLoader` types resolve client configurations, and share pooled clients, like the built-in loaders. Request bounds, and the longer `read` timeout a long poll needs, stay with the caller.
- - Runtime: The HTTP client cache also compares `dnsResolver` and `networkFrameworkWaitForConnectivity` when deciding whether a cached client matches a resolved configuration.
-
 ### Miscellaneous
 
- - Runtime: Decisions evaluate against one prepared policy set, instead of compiling the full bundle set once per registered query.
- - Runtime: A bundle update that only changes data reuses the compiled policies.
- - Runtime: Discovery compiles its bundle once per download, and re-evaluates it without recompiling on a 304 Not Modified.
- - Runtime: HTTP clients now pool correctly for TLS configurations with unset PSK providers, instead of being rebuilt on every request.
- - Runtime: Long-polling bundle and discovery loaders wait out the polling delay after a failed poll, like OPA, instead of retrying at once.
- - Runtime: `decision()` logs each decision at debug level, instead of logging the full result at info level. An error is described the way its decision log event does, and with decision logging on, the result is masked like the event's.
- - Runtime: With several concurrent `run()` calls, only the last one to return shuts down the Runtime's cached HTTP clients (`HTTPClientCache.shutdownAll()`), after the final decision log upload. An earlier return leaves the clients of the runs still going alone, instead of interrupting their bundle polls and uploads. A `run()` that starts during that shutdown waits for it to finish.
+ - `decision()` logs each decision at debug level, instead of logging the full result at info level. Decisions are logged after masking has been applied.
+
 
 ## 0.0.5
 
