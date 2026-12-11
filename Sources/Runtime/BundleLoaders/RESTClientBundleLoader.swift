@@ -230,7 +230,7 @@ extension OPA {
             }
 
             self.name = name
-            self.fetchURL = service.url.appending(resource: resource.resource ?? "/bundle/\(name)")
+            self.fetchURL = try service.url.appending(resource: resource.resource ?? "/bundle/\(name)")
             self.etag = etag ?? ""
             self.serviceConfig = service
             self.bundleConfig = resource
@@ -286,7 +286,7 @@ extension OPA {
 
             self.name = "discovery"
             // TODO: Should we default this to: "/bundles/discovery"?
-            self.fetchURL = service.url.appending(resource: discovery.resource)
+            self.fetchURL = try service.url.appending(resource: discovery.resource)
             self.etag = etag ?? ""
             self.serviceConfig = service
             self.bundleConfig = try BundleSourceConfig(
@@ -573,14 +573,20 @@ extension URL {
     /// component and percent-encodes reserved characters like `?` and `#`,
     /// which would turn `example?foo=bar` into `.../example%3Ffoo=bar`. So we
     /// split off the query/fragment tail before appending, then attach it
-    /// as a raw suffix.
-    func appending(resource: String) -> URL {
+    /// as a raw suffix. We throw when the joined URL doesn't parse.
+    func appending(resource: String) throws -> URL {
         guard let splitIdx = resource.firstIndex(where: { $0 == "?" || $0 == "#" }) else {
             return self.appending(path: resource)
         }
         let pathPart = String(resource[..<splitIdx])
         let queryAndFragment = String(resource[splitIdx...])
-        let withPath = self.appending(path: pathPart)
-        return URL(string: withPath.absoluteString + queryAndFragment) ?? withPath
+        let joined = self.appending(path: pathPart).absoluteString + queryAndFragment
+        guard let url = URL(string: joined) else {
+            throw RuntimeError(
+                code: .internalError,
+                message: "Resource \"\(resource)\" does not form a valid URL with service URL \(self.absoluteString)."
+            )
+        }
+        return url
     }
 }

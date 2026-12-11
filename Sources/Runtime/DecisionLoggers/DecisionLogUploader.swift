@@ -52,7 +52,7 @@ extension OPA {
         ) throws {
             self.service = service
             self.serviceName = serviceName
-            self.uploadURL = service.url.appending(resource: resource)
+            self.uploadURL = try service.url.appending(resource: resource)
             self.uploadSizeLimitBytes = Int(uploadSizeLimitBytes)
             self.httpClientConfigSource = httpClientConfig
             self.httpClientCache = httpClientCache

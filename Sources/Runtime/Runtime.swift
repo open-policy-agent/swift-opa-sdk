@@ -234,7 +234,8 @@ extension OPA {
         ///
         /// - Parameters:
         ///   - config: The boot configuration.
-        ///   - instanceID: An identifier for this Runtime instance.
+        ///   - instanceID: An identifier for this Runtime instance, sent as the
+        ///     decision log `id` label. It defaults to a random lowercase UUID, like OPA.
         ///   - headers: Custom HTTP headers to set on every request made by
         ///     HTTP-based bundle loaders, including the discovery bundle loader.
         ///   - httpClientConfig: Where bundle loaders and decision log uploads get
@@ -256,7 +257,7 @@ extension OPA {
         ///   invalid or names a plugin missing from `decisionLogPlugins`.
         public init(
             config: OPA.Config,
-            instanceID: String = UUID().uuidString,
+            instanceID: String = UUID().uuidString.lowercased(),
             headers: [String: String]? = nil,
             httpClientConfig: HTTPClientConfigSource? = nil,
             bundleLoaders: [BundleLoader.Type] = [
@@ -390,7 +391,7 @@ extension OPA.Runtime {
     public func decision(
         _ query: String,
         input: AST.RegoValue,
-        decisionID: String = UUID().uuidString
+        decisionID: String = UUID().uuidString.lowercased()
     ) async throws -> OPA.DecisionResult {
         // We timestamp the event when the decision starts, before evaluation.
         let timestamp = Date()
@@ -434,10 +435,6 @@ extension OPA.Runtime {
 // MARK: - Decision Logging
 
 extension OPA.Runtime {
-    /// SDK version emitted as the `version` decision-log label, mirroring OPA's
-    /// EventV1 `labels.version`. Bump this on each release.
-    static let sdkVersion = "0.0.5"
-
     /// Validates and resolves the top-level config's `decision_logs` section
     /// (injecting defaults: service defaulting, delay/upload/buffer defaults,
     /// resource path). Returns nil when decision logging isn't configured.
@@ -543,7 +540,7 @@ extension OPA.Runtime {
         // Build the base event. The policies see its error as an object.
         var labels = context.labels
         labels["id"] = self.instanceID
-        labels["version"] = OPA.Runtime.sdkVersion
+        labels["version"] = OPA.Runtime.decisionLogVersionLabel
         let eventPath = OPA.DecisionLogMaskDropPolicy.queryToEventPath(query)
         var event = OPA.DecisionLogEvent(
             labels: labels,
@@ -1066,7 +1063,7 @@ extension OPA.Runtime {
     ///   - customSyncBuiltins: Synchronous builtins. Available on both the async and sync VM paths.
     public convenience init(
         config: OPA.Config,
-        instanceID: String = UUID().uuidString,
+        instanceID: String = UUID().uuidString.lowercased(),
         headers: [String: String]? = nil,
         httpClientConfig: OPA.HTTPClientConfigSource? = nil,
         bundleLoaders: [OPA.BundleLoader.Type] = [
@@ -1102,7 +1099,7 @@ extension OPA.Runtime {
     public convenience init(
         config: OPA.Config,
         queries: [String]?,
-        instanceID: String = UUID().uuidString,
+        instanceID: String = UUID().uuidString.lowercased(),
         headers: [String: String]? = nil,
         httpClientConfig: OPA.HTTPClientConfigSource? = nil,
         bundleLoaders: [OPA.BundleLoader.Type] = [
@@ -1133,7 +1130,7 @@ extension OPA.Runtime {
     public convenience init(
         config: OPA.Config,
         queries: [String]?,
-        instanceID: String = UUID().uuidString,
+        instanceID: String = UUID().uuidString.lowercased(),
         headers: [String: String]? = nil,
         httpClientConfig: OPA.HTTPClientConfigSource? = nil,
         bundleLoaders: [OPA.BundleLoader.Type] = [

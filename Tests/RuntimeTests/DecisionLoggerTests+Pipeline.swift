@@ -732,7 +732,7 @@ struct DecisionLogPipelineReconfigureTests {
 
         #expect(recorder.ids == ["x"])
         #expect(takeBufferedIDs(pipeline) == ["x"])
-        #expect(capture.messages(atLeast: .info).contains { $0.contains(#""decision_id":"x""#) })
+        #expect(capture.decisionLogEvents.map { $0.contains(#""decision_id":"x""#) } == [true])
     }
 
     @Test(
