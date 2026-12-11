@@ -8,7 +8,7 @@ extension OPA {
     /// This type tracks the latest downloaded version of each configured bundle,
     /// the enforced bundle set, and the last recorded fetch attempts for each.
     ///
-    /// Polls only update ``latest``. Activation (``activateLatest(in:prepare:logger:)``)
+    /// Polls only update ``latest``. Activation (``activateLatest(in:prepare:logger:onCommit:)``)
     /// prepares candidate bundle sets off-lock, and ``commit(_:policySet:now:)`` swaps
     /// the enforced bundle set when one prepares, so the last good bundles stay
     /// enforced when a new bundle version fails.
@@ -30,6 +30,8 @@ extension OPA {
             var activatedAt: [String: Date] = [:]
             /// `nil` when no plans are active.
             var policySet: OPA.PreparedPolicySet?
+            /// The revision of each active bundle, `nil` when none are active.
+            fileprivate(set) var revisions: [String: OPA.DecisionLogEvent.BundleInfo]?
 
             /// The bundles that decisions run against.
             var active: [String: Versioned] {
@@ -410,6 +412,8 @@ extension OPA {
                     activationErrors[name] = nil
                 }
             }
+            next.revisions =
+                next.active.isEmpty ? nil : next.active.mapValues { .init(revision: $0.bundle.manifest.revision) }
             enforced = next
             return true
         }

@@ -54,7 +54,26 @@ extension OPA {
     /// calls may share one Runtime. One activation task, which lives as long
     /// as the Runtime, enforces each download. A downloaded
     /// bundle set becomes active once it prepares successfully, and the last
-    /// good set stays active if a newer one fails.
+    /// good set stays active if a newer one fails. The last `run()` to return
+    /// shuts down the Runtime's HTTP clients, and a `run()` that starts
+    /// meanwhile waits for that shutdown to finish.
+    ///
+    /// ## Decision logging
+    ///
+    /// With a `decision_logs` config section, each decision is logged after its
+    /// drop and mask policies run, to the console, an upload service, or a sink
+    /// passed as one of the `decisionLogPlugins`. We buffer events for the
+    /// upload service from init on, and upload them while `run()` is active.
+    /// When the last `run()` ends, we let the queued uploads finish and drain
+    /// the buffer, all within the `shutdownGracePeriod`.
+    ///
+    /// In `manual` trigger mode, ``triggerDecisionLogUpload()`` uploads them,
+    /// and so does a config change that replaces the buffer or upload service
+    /// (one final upload of the old buffer, like OPA). We don't drain the
+    /// buffer when the last `run()` ends, but the trigger and config change
+    /// uploads already queued still finish within the `shutdownGracePeriod`.
+    /// So before stopping, trigger after the last decision until an upload
+    /// succeeds.
     public final class Runtime: Sendable {
         // MARK: Immutable state
 
@@ -79,16 +98,32 @@ extension OPA {
         /// overwrite any conflicting values.
         public let headers: [String: String]?
 
-        /// Where HTTP-based bundle/discovery loader get their
-        /// `HTTPClient.Configuration`. Forwarded verbatim.
+        /// Where HTTP-based bundle/discovery loaders and decision log uploads get
+        /// their `HTTPClient.Configuration`. Forwarded verbatim.
         public let httpClientConfig: HTTPClientConfigSource?
 
         /// Cache of long-lived `HTTPClient`s shared by all HTTP-based bundle
-        /// loaders (including the discovery loader), so TCP/TLS connections
-        /// stay warm across polls. Internal: consumers control it through
+        /// loaders (including the discovery loader) and decision log uploads,
+        /// so TCP/TLS connections stay warm across polls and uploads.
+        /// Internal: consumers control it through
         /// ``evictCachedHTTPClient(forService:)`` / ``evictAllCachedHTTPClients()``.
-        /// Shut down when `run()` returns.
+        /// Shut down when the last `run()` returns.
         let httpClientCache: OPA.HTTPClientCache
+
+        /// Routes decision log events to their sinks and uploads them.
+        let decisionLogs: OPA.DecisionLogPipeline
+
+        /// The `shutdownGracePeriod` the initializers default to.
+        public static let defaultShutdownGracePeriod: Duration = .seconds(10)
+
+        /// The `run()` calls in progress, and the shutdown the last one to
+        /// return started.
+        private struct Runs {
+            var count = 0
+            /// Drains decision logs, then shuts down the HTTP clients.
+            var shutdown: Task<Void, Never>?
+        }
+        private let runs = Mutex(Runs())
 
         /// Bundle loader type list to use for loading bundles. Ordered by priority.
         private let bundleLoaders: [BundleLoader.Type]
@@ -109,6 +144,19 @@ extension OPA {
             /// configuration updates over time. Built at init from the boot
             /// config or injected directly as an init parameter.
             var configProvider: (any OPA.ConfigProvider)?
+
+            // --- Decision logging ---
+            /// The drop/mask policies the active `decision_logs` config names.
+            /// Nil when no sink takes events. Written only by the pipeline's commit.
+            var decisionLogPolicies: DropMaskPolicies? = nil
+
+            /// What a decision on bundles with `revisions` is logged with. Nil
+            /// when no sink takes events.
+            func decisionLogContext(revisions: [String: OPA.DecisionLogEvent.BundleInfo]?) -> DecisionLogContext? {
+                guard let policies = decisionLogPolicies else { return nil }
+                return DecisionLogContext(
+                    labels: activeConfig.labels, revisions: revisions, drop: policies.drop, mask: policies.mask)
+            }
         }
         private let state: Mutex<State>
 
@@ -189,13 +237,23 @@ extension OPA {
         ///   - instanceID: An identifier for this Runtime instance.
         ///   - headers: Custom HTTP headers to set on every request made by
         ///     HTTP-based bundle loaders, including the discovery bundle loader.
-        ///   - httpClientConfig: Where bundle loaders get their HTTP client configuration.
-        ///     Provider closures receive the ``OPA/ServiceInfo`` of each client's service.
+        ///   - httpClientConfig: Where bundle loaders and decision log uploads get
+        ///     their HTTP client configuration. Provider closures receive the
+        ///     ``OPA/ServiceInfo`` of each client's service.
         ///   - bundleLoaders: BundleLoader types to use, in priority order.
         ///   - configProvider: An optional config provider. If nil and `config.discovery`
         ///     is set, a ``DiscoveryConfigProvider`` is created automatically.
         ///   - customBuiltins: A dictionary of custom `Rego.BuiltinImpl` implementations
         ///     to use with the `OPA.Engine` when bundles are prepared.
+        ///   - decisionLogPlugins: Decision log sinks by name. A `decision_logs.plugin`
+        ///     selects one, and also needs a `plugins.<name>` config entry.
+        ///   - shutdownGracePeriod: How long the last `run()` to return waits for
+        ///     decision log uploads: the upload in flight, the uploads of buffers
+        ///     a config change replaced, and the final drain of the buffer. When
+        ///     it ends, we cancel what's left. `.zero` cancels the uploads in
+        ///     flight and skips the final drain.
+        /// - Throws: An error when the boot config's `decision_logs` section is
+        ///   invalid or names a plugin missing from `decisionLogPlugins`.
         public init(
             config: OPA.Config,
             instanceID: String = UUID().uuidString,
@@ -207,6 +265,8 @@ extension OPA {
             ],
             configProvider: (any OPA.ConfigProvider)? = nil,
             customBuiltins: [String: Rego.BuiltinImpl] = [:],
+            decisionLogPlugins: [String: any OPA.DecisionLogger] = [:],
+            shutdownGracePeriod: Duration = OPA.Runtime.defaultShutdownGracePeriod,
             logger: Logger? = nil
         ) throws {
             self.bootConfig = config
@@ -228,6 +288,13 @@ extension OPA {
                 httpClientConfig: self.httpClientConfig,
                 httpClientCache: self.httpClientCache,
                 logger: self.logger)
+            self.decisionLogs = OPA.DecisionLogPipeline(
+                plugins: decisionLogPlugins,
+                httpClientConfig: self.httpClientConfig,
+                httpClientCache: self.httpClientCache,
+                logger: self.logger,
+                shutdownGracePeriod: shutdownGracePeriod)
+            let decisionLogSettings = try Self.stageDecisionLogs(config, in: self.decisionLogs)
 
             // Build config provider.
             let resolvedProvider: (any OPA.ConfigProvider)?
@@ -257,6 +324,7 @@ extension OPA {
                     activeConfig: config,
                     latestConfig: nil,
                     configProvider: resolvedProvider))
+            self.commitBootDecisionLogs(decisionLogSettings)
 
             // One task runs every activation, so they never overlap. It holds the
             // Runtime only during a pass, so it ends once the Runtime is released.
@@ -315,18 +383,362 @@ extension OPA.Runtime {
     ///   when no bundle set is active yet, or a `RegoError` when the query is not
     ///   served by the active bundles (`unknownQuery`), is not a `data` query
     ///   (`unsupportedQuery`), or fails to evaluate.
+    ///
+    /// Like OPA, failed decisions are logged too, with the error and no result.
+    /// Logging runs before this returns or throws, and a cancelled caller still
+    /// waits for its drop/mask policies, which then run uncancelled.
     public func decision(
         _ query: String,
         input: AST.RegoValue,
         decisionID: String = UUID().uuidString
     ) async throws -> OPA.DecisionResult {
-        guard let policySet = bundleStore.withLock({ $0.enforced.policySet }) else {
-            self.logger.debug("decision: \(decisionID), error: No bundles are active yet.")
-            throw RuntimeError(code: .bundleUnpreparedError, message: "No bundles are active yet.")
+        // We timestamp the event when the decision starts, before evaluation.
+        let timestamp = Date()
+        // Each lock is taken once, briefly. Evaluation runs without any lock held.
+        let (policySet, revisions) = bundleStore.withLock { ($0.enforced.policySet, $0.enforced.revisions) }
+        let context = state.withLock { $0.decisionLogContext(revisions: revisions) }
+        let result: Result<Rego.ResultSet, any Swift.Error>
+        if let policySet {
+            do {
+                result = .success(try await policySet.query(query).evaluate(input: input))
+            } catch {
+                result = .failure(error)
+            }
+        } else {
+            result = .failure(RuntimeError(code: .bundleUnpreparedError, message: "No bundles are active yet."))
         }
-        let result = try await policySet.query(query).evaluate(input: input)
-        self.logger.info("decision: \(decisionID), result: \(result)")
-        return OPA.DecisionResult(id: decisionID, result: result)
+        if let context {
+            // We log the debug line once the drop and mask policies have run.
+            await self.logDecision(
+                query: query, input: input, result: result, decisionID: decisionID, timestamp: timestamp,
+                policySet: policySet, context: context)
+        } else {
+            self.logger.debug("decision: \(decisionID), \(Self.describeDecision(result, query: query))")
+        }
+        return OPA.DecisionResult(id: decisionID, result: try result.get())
+    }
+
+    /// A decision's outcome for the debug log, when decision logging is off.
+    /// Errors are described as an event would record them, so no input value leaks.
+    private static func describeDecision(_ result: Result<Rego.ResultSet, any Swift.Error>, query: String) -> String {
+        switch result {
+        case .success(let resultSet):
+            return "result: \(resultSet)"
+        case .failure(let error):
+            let path = OPA.DecisionLogMaskDropPolicy.queryToEventPath(query) ?? query
+            return "error: \(OPA.DecisionLogEvent.DecisionError(error, path: path).text)"
+        }
+    }
+}
+
+// MARK: - Decision Logging
+
+extension OPA.Runtime {
+    /// SDK version emitted as the `version` decision-log label, mirroring OPA's
+    /// EventV1 `labels.version`. Bump this on each release.
+    static let sdkVersion = "0.0.5"
+
+    /// Validates and resolves the top-level config's `decision_logs` section
+    /// (injecting defaults: service defaulting, delay/upload/buffer defaults,
+    /// resource path). Returns nil when decision logging isn't configured.
+    static func resolveDecisionLogsConfig(_ config: OPA.Config) throws -> OPA.DecisionLogsConfig? {
+        let plugins = Array((config.plugins ?? [:]).keys)
+        try config.decisionLogs?.validateWithContext(
+            serviceNames: Array(config.services.keys), pluginNames: plugins, trigger: nil)
+        // Sorted, so the default service (the first one) is stable across
+        // config changes. OPA's pick follows Go map order, so it's random.
+        return try config.decisionLogs?.resolved(
+            services: config.services.keys.sorted(), plugins: plugins, trigger: nil)
+    }
+
+    /// Validates `config`'s decision log settings for `pipeline`, without applying them.
+    static func stageDecisionLogs(
+        _ config: OPA.Config, in pipeline: OPA.DecisionLogPipeline
+    ) throws -> OPA.DecisionLogPipeline.Staged {
+        try pipeline.stageConfig(resolveDecisionLogsConfig(config), services: config.services)
+    }
+
+    /// Applies staged decision log settings for the boot config, and publishes
+    /// its drop/mask policies for decisions to read.
+    private func commitBootDecisionLogs(_ staged: OPA.DecisionLogPipeline.Staged) {
+        decisionLogs.commitConfig(staged) { routesEvents in
+            let policies = DropMaskPolicies.published(bootConfig.decisionLogs, routesEvents: routesEvents)
+            state.withLock { $0.decisionLogPolicies = policies }
+        }
+    }
+
+    /// Applies staged decision log settings along with `config`, which must
+    /// have staged them. The active config and its drop/mask policies change
+    /// in one state update, and we report the new policies the enforced
+    /// bundles don't define. Returns `true` when the config changed.
+    private func commitConfig(_ staged: OPA.DecisionLogPipeline.Staged, config: OPA.Config) -> Bool {
+        var changed = false
+        var policiesChanged = false
+        decisionLogs.commitConfig(staged) { routesEvents in
+            let policies = DropMaskPolicies.published(config.decisionLogs, routesEvents: routesEvents)
+            changed = updateConfig(result: .success(config)) {
+                policiesChanged = $0.decisionLogPolicies != policies
+                $0.decisionLogPolicies = policies
+            }
+        }
+        if policiesChanged {
+            reportAbsentPolicies(in: bundleStore.withLock { $0.enforced.policySet })
+        }
+        return changed
+    }
+
+    /// What a decision is logged with, read with its policy set. Like OPA,
+    /// which evaluates drop/mask in the decision's read transaction, the
+    /// event is filtered and attributed with the bundles the decision was made
+    /// on, even if newer ones activate.
+    fileprivate struct DecisionLogContext {
+        let labels: [String: String]
+        /// The revisions of the decision's bundles. Nil when there are none.
+        let revisions: [String: OPA.DecisionLogEvent.BundleInfo]?
+        /// The policies to evaluate. Nil when disabled.
+        let drop: DropMaskPolicy?
+        let mask: DropMaskPolicy?
+    }
+
+    /// The drop/mask policies a decision log config names. The raw config is
+    /// sufficient: the effective paths match resolution, and only the raw
+    /// config records whether a path was set explicitly.
+    fileprivate struct DropMaskPolicies: Equatable {
+        let drop: DropMaskPolicy?
+        let mask: DropMaskPolicy?
+
+        /// None when `config` is nil (decision logging not configured).
+        init(_ config: OPA.DecisionLogsConfig?) {
+            drop = config.flatMap {
+                DropMaskPolicy(.drop, path: $0.dropDecision, isExplicit: $0.configuredDropDecision != nil)
+            }
+            mask = config.flatMap {
+                DropMaskPolicy(.mask, path: $0.maskDecision, isExplicit: $0.configuredMaskDecision != nil)
+            }
+        }
+
+        /// The policies to publish for `config`. Nil when no sink takes events.
+        static func published(_ config: OPA.DecisionLogsConfig?, routesEvents: Bool) -> DropMaskPolicies? {
+            routesEvents ? DropMaskPolicies(config) : nil
+        }
+    }
+
+    /// Builds an ``OPA/DecisionLogEvent`` for a decision's result or error, runs
+    /// the drop and mask policies on the decision, and hands it to the
+    /// decision log pipeline. The decision's debug line shows the masked
+    /// result, or that the event was dropped.
+    ///
+    /// Called off-lock from ``decision(_:input:decisionID:)`` once the decision
+    /// is evaluated or fails, with the `policySet` (nil when none was enforced)
+    /// and `context` it was made with.
+    private func logDecision(
+        query: String,
+        input: AST.RegoValue,
+        result: Result<Rego.ResultSet, any Swift.Error>,
+        decisionID: String,
+        timestamp: Date,
+        policySet: OPA.PreparedPolicySet?,
+        context: DecisionLogContext
+    ) async {
+        // Build the base event. The policies see its error as an object.
+        var labels = context.labels
+        labels["id"] = self.instanceID
+        labels["version"] = OPA.Runtime.sdkVersion
+        let eventPath = OPA.DecisionLogMaskDropPolicy.queryToEventPath(query)
+        var event = OPA.DecisionLogEvent(
+            labels: labels,
+            decisionID: decisionID,
+            path: eventPath,
+            query: eventPath == nil ? query : nil,
+            input: input,
+            timestamp: timestamp,
+            bundles: context.revisions)
+        switch result {
+        case .success(let resultSet):
+            event.result = OPA.DecisionLogMaskDropPolicy.decisionValue(from: resultSet)
+        case .failure(let error):
+            event.error = OPA.DecisionLogEvent.DecisionError(error, path: eventPath ?? query)
+        }
+
+        // Like OPA, a policy the decision's bundles don't define is a no-op,
+        // so it costs no event encoding. With no enforced set, neither is defined.
+        func resolve(_ policy: DropMaskPolicy?) -> ResolvedPolicy? {
+            guard let policy, let prepared = try? policySet?.query(policy.query) else { return nil }
+            return (policy, prepared)
+        }
+        let drop = resolve(context.drop)
+        let mask = resolve(context.mask)
+        if drop != nil || mask != nil {
+            let verdict = await applyPoliciesUncancelled(to: event, drop: drop, mask: mask)
+            guard let filtered = verdict.event else {
+                if let failure = verdict.failure {
+                    self.logger.error("decision log \(decisionID) dropped: \(failure)")
+                }
+                self.logger.debug("decision: \(decisionID), dropped from the decision log")
+                return
+            }
+            event = filtered
+        }
+        self.logger.debug("decision: \(decisionID), \(Self.describeDecision(event))")
+
+        // Routed at hand-off, so sinks a config change applied while the
+        // policies ran get the event.
+        await decisionLogs.log(event)
+    }
+
+    /// A logged decision's outcome for the debug log, with its result masked.
+    /// Errors are described as the event records them, so no input value leaks.
+    private static func describeDecision(_ event: OPA.DecisionLogEvent) -> String {
+        if let error = event.error { return "error: \(error.text)" }
+        guard let result = event.result else { return "no result" }
+        guard let encoded = try? OPA.DecisionLogEvent.jsonEncoder.encode(result) else { return "result: \(result)" }
+        return "result: \(String(decoding: encoded, as: UTF8.self))"
+    }
+
+    /// What the drop/mask policies decided for an event.
+    private struct PolicyVerdict {
+        /// The event to log, masked, or nil to drop it.
+        var event: OPA.DecisionLogEvent?
+        /// Why the event was dropped, when a policy couldn't be applied.
+        var failure: String? = nil
+    }
+
+    /// Runs ``applyPolicies(to:drop:mask:)`` as if the caller weren't
+    /// cancelled, so a cancelled caller still filters and logs the decision it
+    /// got. Cancellation can cut policy evaluation short (a builtin that throws
+    /// on it evaluates to undefined, which could skip a mask rule), so an inline
+    /// verdict is only trusted if the caller wasn't cancelled by the time it's
+    /// reached. Otherwise the policies rerun in a new task, which the cancelled
+    /// caller waits for, so their custom builtins can run twice.
+    private func applyPoliciesUncancelled(
+        to event: OPA.DecisionLogEvent,
+        drop: ResolvedPolicy?,
+        mask: ResolvedPolicy?
+    ) async -> PolicyVerdict {
+        if !Task.isCancelled {
+            let verdict = await applyPolicies(to: event, drop: drop, mask: mask)
+            if !Task.isCancelled { return verdict }
+        }
+        return await Task { await self.applyPolicies(to: event, drop: drop, mask: mask) }.value
+    }
+
+    /// Runs the `drop` policy, then the `mask` policy, on `event`. Both get the
+    /// pre-mask event as `input`. Masking is a data-protection control, so any
+    /// failure to apply a policy drops the event.
+    private func applyPolicies(
+        to event: OPA.DecisionLogEvent,
+        drop: ResolvedPolicy?,
+        mask: ResolvedPolicy?
+    ) async -> PolicyVerdict {
+        guard let input = try? Self.policyInput(from: event) else {
+            return PolicyVerdict(event: nil, failure: "failed to encode event for drop/mask policy")
+        }
+        var event = event
+
+        if let drop {
+            switch await evaluatePolicy(drop, input: input) {
+            case .defined(let dropResult):
+                if OPA.DecisionLogMaskDropPolicy.shouldDrop(dropResult) {
+                    return PolicyVerdict(event: nil)
+                }
+            case .failed(let reason):
+                return PolicyVerdict(event: nil, failure: "drop policy failed (\(reason))")
+            }
+        }
+
+        // Populates `erased`/`masked`. A malformed rule drops the event.
+        if let mask {
+            switch await evaluatePolicy(mask, input: input) {
+            case .defined(let maskResult):
+                let parsed = OPA.DecisionLogMaskDropPolicy.parseMaskRules(
+                    from: OPA.DecisionLogMaskDropPolicy.decisionValue(from: maskResult))
+                guard parsed.malformed == 0 else {
+                    return PolicyVerdict(event: nil, failure: "\(parsed.malformed) malformed mask rule(s)")
+                }
+                OPA.DecisionLogMaskDropPolicy.apply(rules: parsed.rules, to: &event)
+            case .failed(let reason):
+                return PolicyVerdict(event: nil, failure: "mask policy failed (\(reason))")
+            }
+        }
+        return PolicyVerdict(event: event)
+    }
+
+    /// Which decision log policy an entrypoint implements.
+    fileprivate enum DropMaskPolicyKind: String {
+        case drop, mask
+    }
+
+    /// A drop/mask policy entrypoint from the decision log config.
+    fileprivate struct DropMaskPolicy: Equatable {
+        let kind: DropMaskPolicyKind
+        /// The engine query, `data/<path>`.
+        let query: String
+        /// The plan entrypoint `query` resolves to, as `opa build -e` takes it.
+        let path: String
+        /// Whether the path was configured rather than defaulted.
+        let isExplicit: Bool
+
+        /// Nil when `path` is empty, which disables the policy.
+        init?(_ kind: DropMaskPolicyKind, path: String, isExplicit: Bool) {
+            guard let query = OPA.DecisionLogMaskDropPolicy.configPathToQuery(path),
+                let path = try? queryToEntryPoint(query)
+            else { return nil }
+            self.kind = kind
+            self.query = query
+            self.path = path
+            self.isExplicit = isExplicit
+        }
+    }
+
+    /// A drop/mask policy and its query, prepared on the decision's policy set.
+    private typealias ResolvedPolicy = (policy: DropMaskPolicy, query: OPA.Engine.PreparedQuery)
+
+    /// Reports each published drop/mask policy that `policySet` doesn't
+    /// define. We check when the enforced bundles or the published policies
+    /// change. With no bundles active, decisions fail with their own error,
+    /// so we report nothing.
+    private func reportAbsentPolicies(in policySet: OPA.PreparedPolicySet?) {
+        guard let policySet, let policies = state.withLock({ $0.decisionLogPolicies }) else { return }
+        let absent = [policies.drop, policies.mask].compactMap { $0 }.filter { (try? policySet.query($0.query)) == nil }
+        for policy in absent {
+            let message =
+                "decision log \(policy.kind.rawValue) policy \(policy.path) not found in the active bundles"
+            guard policy.isExplicit else {
+                self.logger.debug("\(message), skipping it")
+                continue
+            }
+            let effect = policy.kind == .mask ? "events are logged unmasked" : "no events are dropped"
+            let hint = "Build the bundle with `opa build -t plan -e \(policy.path)` to include it."
+            self.logger.warning("\(message), so \(effect). \(hint)")
+        }
+    }
+
+    /// Outcome of evaluating a drop/mask policy entrypoint.
+    private enum DropMaskPolicyOutcome {
+        /// The entrypoint evaluated to this result set.
+        case defined(Rego.ResultSet)
+        /// The entrypoint couldn't be evaluated, for this reason. Callers
+        /// should fail-closed and drop the event.
+        case failed(String)
+    }
+
+    /// Evaluates a drop/mask policy the decision's bundles define, with the
+    /// precomputed policy `input`.
+    private func evaluatePolicy(_ resolved: ResolvedPolicy, input: AST.RegoValue) async -> DropMaskPolicyOutcome {
+        do {
+            return .defined(try await resolved.query.evaluate(input: input))
+        } catch {
+            // Described as a decision's error would be, so no input value leaks.
+            let failure = OPA.DecisionLogEvent.DecisionError(error, path: resolved.policy.path)
+            return .failed("\(resolved.policy.query) evaluation failed: \(failure.text)")
+        }
+    }
+
+    /// Encodes a decision event to the `AST.RegoValue` a drop/mask policy
+    /// receives as its `input` document (OPA's `EventV1` JSON shape).
+    static func policyInput(from event: OPA.DecisionLogEvent) throws -> AST.RegoValue {
+        let data = try OPA.DecisionLogEvent.jsonEncoder.encode(event)
+        return try AST.RegoValue(jsonData: data)
     }
 }
 
@@ -344,17 +756,51 @@ extension OPA.Runtime {
     ///
     /// The initial active config is always emitted to bootstrap bundle
     /// workers, even if no config provider is present.
+    ///
+    /// While any `run()` is active, buffered decision log events are uploaded.
+    /// Only the last `run()` to return, on any path, lets the queued uploads
+    /// finish and drains the buffer (except in manual trigger mode) within the
+    /// `shutdownGracePeriod`, and then shuts down the cached HTTP clients. So
+    /// an earlier return never interrupts the requests of a `run()` still
+    /// going. A `run()` that starts during that shutdown waits for it, so it
+    /// never draws a client that's about to shut down.
     public func run() async throws {
-        // Shut down cached HTTP clients on every exit path (normal return,
-        // thrown error, or cancellation). `defer` cannot await, so we bracket
-        // the worker group explicitly.
+        let (isFirst, previousShutdown) = runs.withLock { runs in
+            runs.count += 1
+            return (runs.count == 1, runs.shutdown)
+        }
+        await previousShutdown?.value
+        if isFirst { self.decisionLogs.start() }
+
+        // `defer` can't await, so we bracket the worker group explicitly.
+        let result: Result<Void, any Error>
         do {
             try await self.runWorkerGroup()
+            result = .success(())
         } catch {
-            await self.httpClientCache.shutdownAll()
-            throw error
+            result = .failure(error)
         }
-        await self.httpClientCache.shutdownAll()
+        await self.runEnded()
+        try result.get()
+    }
+
+    /// The `run()` calls in progress. For tests and diagnostics.
+    var runCount: Int { runs.withLock { $0.count } }
+
+    /// Ends a `run()`. The last one to end starts the shutdown, and every
+    /// `run()` that starts before it finishes waits for it.
+    private func runEnded() async {
+        let shutdown = runs.withLock { runs -> Task<Void, Never>? in
+            runs.count -= 1
+            guard runs.count == 0 else { return nil }
+            let shutdown = Task { [decisionLogs, httpClientCache] in
+                await decisionLogs.stop()
+                await httpClientCache.shutdownAll()
+            }
+            runs.shutdown = shutdown
+            return shutdown
+        }
+        await shutdown?.value
     }
 
     /// Runs the config-provider polling task and the bundle-worker managing
@@ -372,7 +818,16 @@ extension OPA.Runtime {
             let configSink: OPA.ConfigUpdateSink = { update in
                 switch update {
                 case .updated(let config):
-                    if self.updateConfig(result: .success(config)) {
+                    // Like OPA, invalid decision log settings reject the whole config.
+                    let decisionLogSettings: OPA.DecisionLogPipeline.Staged
+                    do {
+                        decisionLogSettings = try Self.stageDecisionLogs(config, in: self.decisionLogs)
+                    } catch {
+                        self.logger.error("Config rejected, its decision_logs section is invalid: \(error)")
+                        _ = self.updateConfig(result: .failure(error))
+                        return
+                    }
+                    if self.commitConfig(decisionLogSettings, config: config) {
                         configContinuation.yield(config)
                     }
                 case .failed(let error):
@@ -408,6 +863,9 @@ extension OPA.Runtime {
                 httpClientCache: self.httpClientCache,
                 sink: { name, update in self.applyBundleUpdate(name: name, update: update) },
                 onRemoved: { names in self.pruneBundles(names) },
+                // Keep the decision log upload service's HTTP client warm
+                // across reloads, alongside the bundle/discovery clients.
+                additionalRetainedServices: { self.decisionLogs.retainedServices },
                 logger: self.logger)
             group.addTask {
                 await manager.run(configs: configStream)
@@ -432,9 +890,11 @@ extension OPA.Runtime {
     ///
     /// - Returns: `true` when the config generation advanced (a new, changed
     ///   config was applied), so the caller knows to forward it to consumers.
+    ///   `onChange` updates the rest of the state along with such a config.
     @discardableResult
     private func updateConfig(
-        result: Result<OPA.Config, any Swift.Error>
+        result: Result<OPA.Config, any Swift.Error>,
+        onChange: (inout State) -> Void = { _ in }
     ) -> Bool {
         state.withLock { state -> Bool in
             // Deduplicate — skip if the result hasn't meaningfully changed.
@@ -451,6 +911,7 @@ extension OPA.Runtime {
                 self.logger.debug("Config updated.")
                 state.activeConfig = new
                 state.latestConfig = result
+                onChange(&state)
                 return true
             default:
                 // A new (first or changed) failure. The polling loop already
@@ -539,11 +1000,37 @@ extension OPA.Runtime {
         await OPA.BundleStore.activateLatest(
             in: bundleStore,
             prepare: { try await OPA.BundleStore.prepare($0, customBuiltins: customBuiltins) },
-            logger: logger)
+            logger: logger, onCommit: reportAbsentPolicies(in:))
     }
 }
 
 public typealias DecisionIDGenerator = @Sendable () async throws -> String
+
+// MARK: - Decision log uploads
+
+extension OPA.Runtime {
+    /// Uploads the buffered decision log events now, in one attempt, like
+    /// OPA's manual trigger. It works in any trigger mode, and returns at once
+    /// when no upload service is configured.
+    ///
+    /// The attempt waits for the uploads already queued, including a config
+    /// change's final upload of a replaced buffer, so it also sends what that
+    /// upload left. It skips any retry's backoff wait. While ``run()`` is
+    /// active it uses the Runtime's pooled HTTP clients, and otherwise an
+    /// HTTP client that's shut down afterwards. In `manual` trigger mode, the
+    /// only other upload is the one final upload of a buffer that a config
+    /// change replaces. When the last ``run()`` ends, we let the uploads
+    /// already queued finish within the `shutdownGracePeriod`, but we don't
+    /// drain the buffer. So before stopping the Runtime, call this after the
+    /// last decision until it succeeds.
+    ///
+    /// - Throws: ``RuntimeError`` with code ``RuntimeError/Code/decisionLogUploadError``
+    ///   when the upload fails, with the unsent events buffered again for the
+    ///   next attempt. A cancelled caller gets `CancellationError`.
+    public func triggerDecisionLogUpload() async throws {
+        try await decisionLogs.trigger()
+    }
+}
 
 // MARK: - HTTP client cache control
 
@@ -569,7 +1056,7 @@ extension OPA.Runtime {
     /// Initializes a Runtime with separate async-only and synchronous builtin dictionaries,
     /// mirroring the typed parameter style used by ``OPA/Engine``.
     ///
-    /// Prefer the ``init(config:instanceID:headers:httpClientConfig:bundleLoaders:configProvider:customBuiltins:logger:)``
+    /// Prefer the ``init(config:instanceID:headers:httpClientConfig:bundleLoaders:configProvider:customBuiltins:decisionLogPlugins:shutdownGracePeriod:logger:)``
     /// overload that accepts ``Rego/BuiltinImpl`` values when possible — it carries sync/async
     /// intent in the type and avoids an extra merge step. Use this overload when you already hold
     /// typed dictionaries and don't want to convert them manually.
@@ -589,6 +1076,8 @@ extension OPA.Runtime {
         configProvider: (any OPA.ConfigProvider)? = nil,
         customAsyncBuiltins: [String: Rego.AsyncBuiltin] = [:],
         customSyncBuiltins: [String: Rego.SyncBuiltin] = [:],
+        decisionLogPlugins: [String: any OPA.DecisionLogger] = [:],
+        shutdownGracePeriod: Duration = OPA.Runtime.defaultShutdownGracePeriod,
         logger: Logger? = nil
     ) throws {
         var combined: [String: Rego.BuiltinImpl] = Dictionary(
@@ -603,6 +1092,8 @@ extension OPA.Runtime {
             bundleLoaders: bundleLoaders,
             configProvider: configProvider,
             customBuiltins: combined,
+            decisionLogPlugins: decisionLogPlugins,
+            shutdownGracePeriod: shutdownGracePeriod,
             logger: logger)
     }
 
@@ -620,6 +1111,8 @@ extension OPA.Runtime {
         ],
         configProvider: (any OPA.ConfigProvider)? = nil,
         customBuiltins: [String: Rego.BuiltinImpl] = [:],
+        decisionLogPlugins: [String: any OPA.DecisionLogger] = [:],
+        shutdownGracePeriod: Duration = OPA.Runtime.defaultShutdownGracePeriod,
         logger: Logger? = nil
     ) throws {
         try self.init(
@@ -630,6 +1123,8 @@ extension OPA.Runtime {
             bundleLoaders: bundleLoaders,
             configProvider: configProvider,
             customBuiltins: customBuiltins,
+            decisionLogPlugins: decisionLogPlugins,
+            shutdownGracePeriod: shutdownGracePeriod,
             logger: logger)
     }
 
@@ -648,6 +1143,8 @@ extension OPA.Runtime {
         configProvider: (any OPA.ConfigProvider)? = nil,
         customAsyncBuiltins: [String: Rego.AsyncBuiltin] = [:],
         customSyncBuiltins: [String: Rego.SyncBuiltin] = [:],
+        decisionLogPlugins: [String: any OPA.DecisionLogger] = [:],
+        shutdownGracePeriod: Duration = OPA.Runtime.defaultShutdownGracePeriod,
         logger: Logger? = nil
     ) throws {
         try self.init(
@@ -659,6 +1156,8 @@ extension OPA.Runtime {
             configProvider: configProvider,
             customAsyncBuiltins: customAsyncBuiltins,
             customSyncBuiltins: customSyncBuiltins,
+            decisionLogPlugins: decisionLogPlugins,
+            shutdownGracePeriod: shutdownGracePeriod,
             logger: logger)
     }
 }

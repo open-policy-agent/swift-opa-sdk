@@ -248,11 +248,18 @@ extension OPA {
         public let partitionName: String?
         public let reporting: ReportingConfig
         public let requestContext: RequestContextConfig
-        public let maskDecision: String
-        public let dropDecision: String
+        /// `mask_decision` as configured. Nil when omitted.
+        package let configuredMaskDecision: String?
+        /// `drop_decision` as configured. Nil when omitted.
+        package let configuredDropDecision: String?
         public let consoleLogs: Bool
         public let resource: String?
         public let ndBuiltinCache: Bool?
+
+        /// The mask policy path, ``defaultMaskDecisionPath`` unless configured.
+        public var maskDecision: String { configuredMaskDecision ?? defaultMaskDecisionPath }
+        /// The drop policy path, ``defaultDropDecisionPath`` unless configured.
+        public var dropDecision: String { configuredDropDecision ?? defaultDropDecisionPath }
 
         public init(
             plugin: String? = nil,
@@ -260,8 +267,8 @@ extension OPA {
             partitionName: String? = nil,
             reporting: ReportingConfig? = nil,
             requestContext: RequestContextConfig = RequestContextConfig(),
-            maskDecision: String = defaultMaskDecisionPath,
-            dropDecision: String = defaultDropDecisionPath,
+            maskDecision: String? = nil,
+            dropDecision: String? = nil,
             consoleLogs: Bool = false,
             resource: String? = nil,
             ndBuiltinCache: Bool? = nil
@@ -271,8 +278,8 @@ extension OPA {
             self.partitionName = partitionName
             self.reporting = try reporting ?? ReportingConfig()
             self.requestContext = requestContext
-            self.maskDecision = maskDecision
-            self.dropDecision = dropDecision
+            self.configuredMaskDecision = maskDecision
+            self.configuredDropDecision = dropDecision
             self.consoleLogs = consoleLogs
             self.resource = resource
             self.ndBuiltinCache = ndBuiltinCache
@@ -285,8 +292,8 @@ extension OPA {
             case partitionName = "partition_name"
             case reporting
             case requestContext = "request_context"
-            case maskDecision = "mask_decision"
-            case dropDecision = "drop_decision"
+            case configuredMaskDecision = "mask_decision"
+            case configuredDropDecision = "drop_decision"
             case consoleLogs = "console"
             case resource
             case ndBuiltinCache = "nd_builtin_cache"
@@ -304,12 +311,8 @@ extension OPA {
                 try container.decodeIfPresent(
                     RequestContextConfig.self, forKey: .requestContext)
                 ?? RequestContextConfig()
-            self.maskDecision =
-                try container.decodeIfPresent(String.self, forKey: .maskDecision)
-                ?? defaultMaskDecisionPath
-            self.dropDecision =
-                try container.decodeIfPresent(String.self, forKey: .dropDecision)
-                ?? defaultDropDecisionPath
+            self.configuredMaskDecision = try container.decodeIfPresent(String.self, forKey: .configuredMaskDecision)
+            self.configuredDropDecision = try container.decodeIfPresent(String.self, forKey: .configuredDropDecision)
             self.consoleLogs =
                 try container.decodeIfPresent(Bool.self, forKey: .consoleLogs) ?? false
             self.resource = try container.decodeIfPresent(String.self, forKey: .resource)
@@ -435,14 +438,14 @@ extension OPA {
                 resolvedUploadLimit = requestedUploadLimit
             }
 
-            // Resolve buffer size defaults
-            let resolvedBufferSizeBytes = reporting.bufferSizeLimitBytes ?? defaultBufferSizeLimitBytes
-            let resolvedBufferSizeEvents = reporting.bufferSizeLimitEvents ?? defaultBufferSizeLimitEvents
+            // Buffer-size fields pass through unchanged, with nil meaning the
+            // default for the buffer type (`defaultBufferSizeLimitEvents` or
+            // `defaultBufferSizeLimitBytes`), which the consumer applies.
 
             let resolvedReporting = try ReportingConfig(
                 bufferType: reporting.bufferType,
-                bufferSizeLimitBytes: resolvedBufferSizeBytes,
-                bufferSizeLimitEvents: resolvedBufferSizeEvents,
+                bufferSizeLimitBytes: reporting.bufferSizeLimitBytes,
+                bufferSizeLimitEvents: reporting.bufferSizeLimitEvents,
                 uploadSizeLimitBytes: resolvedUploadLimit,
                 minDelaySeconds: resolvedMinDelay,
                 maxDelaySeconds: resolvedMaxDelay,
@@ -458,6 +461,7 @@ extension OPA {
                 resolvedResource = resource ?? defaultResourcePath
             }
 
+            // Mask/drop paths are injected like the other defaults.
             return try DecisionLogsConfig(
                 plugin: plugin,
                 service: resolvedService,

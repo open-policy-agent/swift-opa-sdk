@@ -7,6 +7,19 @@ project adheres to [Semantic Versioning](http://semver.org/).
 
 This release updates the library to use `swift-opa`'s 0.0.12 `PreparedPolicySet` type, greatly simplifying how bundles are activated and how decisions are created.
 Bundles now follow OPA's "keep the last good bundles" behavior: a downloaded bundle only becomes active once it prepares successfully alongside the other active bundles.
+It also adds decision logging, following OPA's `decision_logs` configuration.
+
+### Decision Logging
+
+ - Each decision, including a failed one, is logged after the bundles' drop and mask policies (`drop_decision`, `mask_decision`) run. Events go to the console (`console`), an upload service (`service`), and a plugin `DecisionLogger` sink (`plugin`), independently, like OPA.
+ - Plugin sinks implement the new `OPA.DecisionLogger` protocol, and are passed by name with the new `decisionLogPlugins:` argument of every `Runtime` initializer. A `decision_logs.plugin` needs both an injected sink and a `plugins.<name>` config entry.
+ - Uploads support the `size` and `event` buffer types and the `reporting` limits. Events are buffered from init on, and uploaded while `run()` is active.
+ - The new `shutdownGracePeriod:` argument of every `Runtime` initializer (`OPA.Runtime.defaultShutdownGracePeriod`, 10 seconds) bounds the decision log uploads when the last `run()` ends. The upload in flight finishes, then the final upload retries until the buffer is empty, and when the period ends, the Runtime cancels what's left. `.zero` cancels the upload in flight and skips the final upload.
+ - Uploads size each gzip chunk from a running estimate of the compression ratio, so a chunk is usually compressed about once.
+ - In `periodic` trigger mode (the default), uploads run on a timer between `min_delay_seconds` and `max_delay_seconds`. In `immediate` mode, each decision also starts one.
+ - The upload service's `response_header_timeout_seconds` bounds each decision log upload like a bundle fetch: it caps the wait for response headers, and then each wait for the next response body chunk. Uploads share the service's pooled HTTP client with its bundle and discovery fetches.
+ - The new `triggerDecisionLogUpload()` method uploads the buffered events at once, with or without an active `run()`, and throws `RuntimeError(code: .decisionLogUploadError)` when the upload fails. In `manual` trigger mode, the only other upload is the one final upload of a buffer that a config change replaces (a new upload service or buffer policy), like OPA. When the last `run()` ends, manual mode has no final upload, though the trigger and config change uploads already queued still finish within the grace period. So call it after the last decision until it succeeds before stopping the Runtime.
+ - A boot config with an invalid `decision_logs` section makes the `Runtime` initializer throw. A discovered config with one is rejected whole, and the active config stays in place.
 
 ### Breaking Changes
 
@@ -37,6 +50,8 @@ Queries no longer need registering, since every entrypoint is prepared once when
  - Runtime: Discovery compiles its bundle once per download, and re-evaluates it without recompiling on a 304 Not Modified.
  - Runtime: HTTP clients now pool correctly for TLS configurations with unset PSK providers, instead of being rebuilt on every request.
  - Runtime: Long-polling bundle and discovery loaders wait out the polling delay after a failed poll, like OPA, instead of retrying at once.
+ - Runtime: `decision()` logs each decision at debug level, instead of logging the full result at info level. An error is described the way its decision log event does, and with decision logging on, the result is masked like the event's.
+ - Runtime: With several concurrent `run()` calls, only the last one to return shuts down the Runtime's cached HTTP clients (`HTTPClientCache.shutdownAll()`), after the final decision log upload. An earlier return leaves the clients of the runs still going alone, instead of interrupting their bundle polls and uploads. A `run()` that starts during that shutdown waits for it to finish.
 
 ## 0.0.5
 

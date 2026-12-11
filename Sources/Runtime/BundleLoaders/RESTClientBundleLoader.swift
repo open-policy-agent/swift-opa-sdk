@@ -163,27 +163,6 @@ extension OPA {
             return injected
         }
 
-        /// Joins a service base URL with a resource string that may contain
-        /// a query string or fragment.
-        ///
-        /// We had bugs in URL handling previously from using just
-        /// `URL.appending(path:)`, because it treats its argument as a
-        /// literal path component and percent-encodes reserved characters
-        /// like `?` and `#`. That breaks resources of the form
-        /// `example?foo=bar`, which turn into `.../example%3Ffoo=bar`.
-        ///
-        /// Here we split off the query/fragment tail before appending, then
-        /// attach it as a raw suffix.
-        private static func buildFetchURL(baseURL: URL, resource: String) -> URL {
-            guard let splitIdx = resource.firstIndex(where: { $0 == "?" || $0 == "#" }) else {
-                return baseURL.appending(path: resource)
-            }
-            let pathPart = String(resource[..<splitIdx])
-            let queryAndFragment = String(resource[splitIdx...])
-            let withPath = baseURL.appending(path: pathPart)
-            return URL(string: withPath.absoluteString + queryAndFragment) ?? withPath
-        }
-
         /// Builds the credential loader for a service's credentials. Fails
         /// for credential types the REST client doesn't yet support, so
         /// misconfigurations surface at init time rather than at the
@@ -251,8 +230,7 @@ extension OPA {
             }
 
             self.name = name
-            self.fetchURL = Self.buildFetchURL(
-                baseURL: service.url, resource: resource.resource ?? "/bundle/\(name)")
+            self.fetchURL = service.url.appending(resource: resource.resource ?? "/bundle/\(name)")
             self.etag = etag ?? ""
             self.serviceConfig = service
             self.bundleConfig = resource
@@ -308,8 +286,7 @@ extension OPA {
 
             self.name = "discovery"
             // TODO: Should we default this to: "/bundles/discovery"?
-            self.fetchURL = Self.buildFetchURL(
-                baseURL: service.url, resource: discovery.resource)
+            self.fetchURL = service.url.appending(resource: discovery.resource)
             self.etag = etag ?? ""
             self.serviceConfig = service
             self.bundleConfig = try BundleSourceConfig(
@@ -585,5 +562,25 @@ extension OPA {
 
             req.headers.replaceOrAdd(name: "authorization", value: "\(self.config.scheme) \(token)")
         }
+    }
+}
+
+extension URL {
+    /// Joins a service base URL with a resource string that may contain
+    /// a query string or fragment.
+    ///
+    /// `URL.appending(path:)` treats its argument as a literal path
+    /// component and percent-encodes reserved characters like `?` and `#`,
+    /// which would turn `example?foo=bar` into `.../example%3Ffoo=bar`. So we
+    /// split off the query/fragment tail before appending, then attach it
+    /// as a raw suffix.
+    func appending(resource: String) -> URL {
+        guard let splitIdx = resource.firstIndex(where: { $0 == "?" || $0 == "#" }) else {
+            return self.appending(path: resource)
+        }
+        let pathPart = String(resource[..<splitIdx])
+        let queryAndFragment = String(resource[splitIdx...])
+        let withPath = self.appending(path: pathPart)
+        return URL(string: withPath.absoluteString + queryAndFragment) ?? withPath
     }
 }

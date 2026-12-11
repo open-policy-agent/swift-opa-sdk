@@ -14,7 +14,7 @@ import Testing
 
 /// Covers the `.tls` / `.configuration` provider cases of
 /// ``OPA/HTTPClientConfigSource``: per-load invocation, rotation, failure
-/// handling, and precedence over `credentials.client_tls`.
+/// handling, precedence over `credentials.client_tls`, and decision log uploads.
 @Suite("RuntimeHTTPClientConfigSourceTests")
 struct RuntimeHTTPClientConfigSourceTests {
 
@@ -493,6 +493,137 @@ struct RuntimeHTTPClientConfigSourceTests {
             "a fixed configuration still lets client_tls supply the TLS settings")
     }
 
+    // MARK: - Decision log uploads
+
+    @Test("a provider throw surfaces from a decision log upload verbatim")
+    func testUploaderSurfacesProviderThrow() async throws {
+        let uploader = try Self.makeUploader(
+            configJSON: makeETagTestConfig(baseURL: "https://example.com"),
+            httpClientConfig: .tls { _ in throw ProviderFailure.identityUnavailable })
+
+        do {
+            try await uploader.upload([makeTestEvent("d1")])
+            Issue.record("expected the provider's error")
+        } catch {
+            #expect(error as? ProviderFailure == .identityUnavailable, "got \(error)")
+        }
+    }
+
+    @Test("a .configuration provider's configuration carries decision log uploads end-to-end")
+    func testUploaderUsesProviderConfigurationEndToEnd() async throws {
+        let server = try await TestLogIngestServer.start()
+        defer { Task { try? await server.shutdown() } }
+
+        // `logs.invalid` only resolves through the provider's DNS override, so
+        // an upload can only succeed on the provider's configuration.
+        let calls = NIOLockedValueBox<[String]>([])
+        let uploader = try Self.makeUploader(
+            configJSON: makeETagTestConfig(baseURL: "http://logs.invalid:\(server.port)"),
+            httpClientConfig: .configuration { service in
+                calls.withLockedValue { $0.append(service.name) }
+                var clientConfig = Self.shortTimeoutConfiguration()
+                clientConfig.dnsOverride = ["logs.invalid": "127.0.0.1"]
+                return clientConfig
+            })
+
+        try await uploader.upload([makeTestEvent("d1")])
+        try await uploader.upload([makeTestEvent("d2")])
+
+        #expect(calls.withLockedValue { $0 } == ["test-svc", "test-svc"])
+        #expect(server.events.map(\.decisionID) == ["d1", "d2"])
+    }
+
+    /// How the shared service's configuration is supplied.
+    enum SharedClientCase: CaseIterable, Sendable {
+        case providerClosure
+        case clientTLSCredential
+    }
+
+    @Test(
+        "a bundle loader and decision log uploader on one service share a cached client",
+        arguments: SharedClientCase.allCases)
+    func testLoaderAndUploaderShareCachedClient(_ sharedCase: SharedClientCase) async throws {
+        let env = try makeClientTLSEnv()
+        defer { env.cleanup() }
+        let cache = OPA.HTTPClientCache()
+
+        // Nothing listens on the target, so both requests fail fast. Only the
+        // cache lookups they make matter here. The client_tls case uses a
+        // `.fixed` source because the nil default's 90s connect retries are too slow.
+        let configJSON: String
+        let source: OPA.HTTPClientConfigSource
+        switch sharedCase {
+        case .providerClosure:
+            configJSON = makeETagTestConfig(baseURL: "http://127.0.0.1:1")
+            source = .configuration { _ in
+                var clientConfig = Self.fastFailConfiguration()
+                clientConfig.tlsConfiguration = TLSConfiguration.makeClientConfiguration()
+                return clientConfig
+            }
+        case .clientTLSCredential:
+            configJSON = Self.clientTLSConfigJSON(
+                baseURL: "http://127.0.0.1:1", cert: env.clientCert, privateKey: env.clientKey)
+            source = .fixed(Self.fastFailConfiguration())
+        }
+        var loader = try makeRESTClientBundleLoader(
+            configJSON: configJSON, httpClientConfig: source, httpClientCache: cache)
+        let uploader = try Self.makeUploader(
+            configJSON: configJSON, httpClientConfig: source, httpClientCache: cache)
+
+        _ = await loader.load()
+        let pooled = cache.client(service: "test-svc", configuration: loader.httpClientConfig)
+        _ = try? await uploader.upload([makeTestEvent("d1")])
+        let afterUpload = cache.client(service: "test-svc", configuration: loader.httpClientConfig)
+        await cache.shutdownAll()
+
+        #expect(
+            afterUpload === pooled,
+            "the uploader must present the loader's configuration, not evict its client")
+    }
+
+    /// A header timeout over AsyncHTTPClient's 90s default read timeout makes
+    /// the loader raise the read timeout, so the uploader has to raise it the
+    /// same way.
+    @Test(
+        "a bundle loader and decision log uploader on one service resolve configs that pool together",
+        arguments: [false, true])
+    func testLoaderAndUploaderResolveEquivalentConfigs(tlsProvider: Bool) async throws {
+        let configJSON = makeETagTestConfig(baseURL: "https://example.com", responseHeaderTimeoutSeconds: 120)
+        let source: OPA.HTTPClientConfigSource? =
+            tlsProvider ? .tls { _ in TLSConfiguration.makeClientConfiguration() } : nil
+        let loader = try makeRESTClientBundleLoader(configJSON: configJSON, httpClientConfig: source)
+        let uploader = try Self.makeUploader(configJSON: configJSON, httpClientConfig: source)
+
+        let builtIn = try await loader.resolveHTTPClient(longPollWaitSeconds: nil)
+        let uploaderConfig = try await uploader.resolveHTTPClientConfig()
+
+        #expect(builtIn.configuration.timeout.read == .seconds(120))
+        #expect(uploaderConfig.timeout.read == .seconds(120))
+
+        // The uploader's client for the service is the one the loader pooled.
+        let cache = OPA.HTTPClientCache()
+        let pooled = cache.client(pool: builtIn.pool, configuration: builtIn.configuration)
+        #expect(cache.client(service: "test-svc", configuration: uploaderConfig) === pooled)
+        await cache.shutdownAll()
+    }
+
+    @Test("DecisionLogUploader with .tls and credentials.client_tls warns once, naming the ignored cert path")
+    func testUploaderWarnsWhenTLSProviderOverridesClientTLS() async throws {
+        let missing = "/tmp/nonexistent-\(UUID().uuidString)"
+        let capture = CapturingLogHandler()
+        _ = try Self.makeUploader(
+            configJSON: Self.clientTLSConfigJSON(
+                baseURL: "https://example.com", cert: "\(missing).crt", privateKey: "\(missing).key"),
+            httpClientConfig: .tls { _ in TLSConfiguration.makeClientConfiguration() },
+            logger: Logger(label: "test.http-client-config-source") { _ in capture })
+
+        let warnings = capture.messages(atLeast: .warning)
+        #expect(warnings.count == 1, "expected exactly one warning, got \(warnings)")
+        let warning = try #require(warnings.first)
+        #expect(warning.contains("decision log uploads"))
+        #expect(warning.contains("\(missing).crt"))
+    }
+
     // MARK: - Discovery
 
     @Test("DiscoveryConfigProvider forwards a provider source to the discovery loader")
@@ -549,6 +680,14 @@ struct RuntimeHTTPClientConfigSourceTests {
         return clientConfig
     }
 
+    /// Fails a request on the first refused connection instead of retrying
+    /// until the connect timeout.
+    private static func fastFailConfiguration() -> HTTPClient.Configuration {
+        var clientConfig = shortTimeoutConfiguration()
+        clientConfig.connectionPool.retryConnectionEstablishment = false
+        return clientConfig
+    }
+
     private static func clientTLSConfiguration(
         certPath: String,
         keyPath: String,
@@ -560,6 +699,29 @@ struct RuntimeHTTPClientConfigSourceTests {
         tls.privateKey = .privateKey(try NIOSSLPrivateKey(file: keyPath, format: .pem))
         tls.trustRoots = .certificates(try NIOSSLCertificate.fromPEMFile(caCertPath))
         return tls
+    }
+
+    private static func testService(_ configJSON: String) throws -> OPA.ServiceConfig {
+        let config = try JSONDecoder().decode(OPA.Config.self, from: Data(configJSON.utf8))
+        return try #require(config.services["test-svc"])
+    }
+
+    /// Builds an uploader for the `test-svc` service in `configJSON`.
+    private static func makeUploader(
+        configJSON: String,
+        httpClientConfig: OPA.HTTPClientConfigSource?,
+        httpClientCache: OPA.HTTPClientCache? = nil,
+        logger: Logger = Logger(label: "test.http-client-config-source.uploader")
+    ) throws -> OPA.DecisionLogUploader {
+        TestLogging.ensureBootstrapped()
+        return try OPA.DecisionLogUploader(
+            service: testService(configJSON),
+            serviceName: "test-svc",
+            resource: defaultResourcePath,
+            uploadSizeLimitBytes: defaultUploadSizeLimitBytes,
+            httpClientConfig: httpClientConfig,
+            httpClientCache: httpClientCache,
+            logger: logger)
     }
 
     private static func startPlainBundleServer() async throws -> TestBundleServer {

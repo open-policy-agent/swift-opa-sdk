@@ -26,6 +26,25 @@ public func makeTempDir() throws -> URL {
     return tempDir
 }
 
+/// The example bundle's plan, defining `<package>/hello := 1`, at `url`.
+public func makeExamplePlanFile(url: String = "/plan.json", package: String = "foo") -> BundleFile {
+    Rego.BundleFile(
+        url: URL(string: url)!,
+        data: #"""
+            {
+            "static":{"strings":[{"value":"result"},{"value":"1"}],"files":[{"value":"bar.rego"}]},
+            "plans":{"plans":[{"name":"foo/hello","blocks":[{"stmts":[
+            {"type":"CallStmt","stmt":{"func":"g0.data.foo.hello","args":[{"type":"local","value":0},{"type":"local","value":1}],"result":2,"file":0,"col":0,"row":0}},
+            {"type":"AssignVarStmt","stmt":{"source":{"type":"local","value":2},"target":3,"file":0,"col":0,"row":0}},
+            {"type":"MakeObjectStmt","stmt":{"target":4,"file":0,"col":0,"row":0}},
+            {"type":"ObjectInsertStmt","stmt":{"key":{"type":"string_index","value":0},"value":{"type":"local","value":3},"object":4,"file":0,"col":0,"row":0}},
+            {"type":"ResultSetAddStmt","stmt":{"value":4,"file":0,"col":0,"row":0}}]}]}]},
+            "funcs":{"funcs":[{"name":"g0.data.foo.hello","params":[0,1],"return":2,"blocks":[{"stmts":[{"type":"ResetLocalStmt","stmt":{"target":3,"file":0,"col":1,"row":3}},{"type":"MakeNumberRefStmt","stmt":{"Index":1,"target":4,"file":0,"col":1,"row":3}},{"type":"AssignVarOnceStmt","stmt":{"source":{"type":"local","value":4},"target":3,"file":0,"col":1,"row":3}}]},{"stmts":[{"type":"IsDefinedStmt","stmt":{"source":3,"file":0,"col":1,"row":3}},{"type":"AssignVarOnceStmt","stmt":{"source":{"type":"local","value":3},"target":2,"file":0,"col":1,"row":3}}]},{"stmts":[{"type":"ReturnLocalStmt","stmt":{"source":2,"file":0,"col":1,"row":3}}]}],"path":["g0","foo","hello"]}]}
+            }
+            """#.replacingOccurrences(of: "foo", with: package).data(using: .utf8)!
+    )
+}
+
 /// A bundle with plan `<package>/hello` (value 1) under root `<package>`. Give
 /// each bundle in one Runtime its own `package`, since roots and plans can't overlap.
 public func makeExampleBundle(
@@ -38,24 +57,7 @@ public func makeExampleBundle(
     TestLogging.ensureBootstrapped()
     let id = UUID().uuidString
     let manifest = manifest ?? OPA.Manifest(revision: UUID().uuidString, roots: ["/\(id)", package])
-    let planFiles =
-        planFiles ?? [
-            Rego.BundleFile(
-                url: URL(string: "/plan.json")!,
-                data: #"""
-                    {
-                    "static":{"strings":[{"value":"result"},{"value":"1"}],"files":[{"value":"bar.rego"}]},
-                    "plans":{"plans":[{"name":"foo/hello","blocks":[{"stmts":[
-                    {"type":"CallStmt","stmt":{"func":"g0.data.foo.hello","args":[{"type":"local","value":0},{"type":"local","value":1}],"result":2,"file":0,"col":0,"row":0}},
-                    {"type":"AssignVarStmt","stmt":{"source":{"type":"local","value":2},"target":3,"file":0,"col":0,"row":0}},
-                    {"type":"MakeObjectStmt","stmt":{"target":4,"file":0,"col":0,"row":0}},
-                    {"type":"ObjectInsertStmt","stmt":{"key":{"type":"string_index","value":0},"value":{"type":"local","value":3},"object":4,"file":0,"col":0,"row":0}},
-                    {"type":"ResultSetAddStmt","stmt":{"value":4,"file":0,"col":0,"row":0}}]}]}]},
-                    "funcs":{"funcs":[{"name":"g0.data.foo.hello","params":[0,1],"return":2,"blocks":[{"stmts":[{"type":"ResetLocalStmt","stmt":{"target":3,"file":0,"col":1,"row":3}},{"type":"MakeNumberRefStmt","stmt":{"Index":1,"target":4,"file":0,"col":1,"row":3}},{"type":"AssignVarOnceStmt","stmt":{"source":{"type":"local","value":4},"target":3,"file":0,"col":1,"row":3}}]},{"stmts":[{"type":"IsDefinedStmt","stmt":{"source":3,"file":0,"col":1,"row":3}},{"type":"AssignVarOnceStmt","stmt":{"source":{"type":"local","value":3},"target":2,"file":0,"col":1,"row":3}}]},{"stmts":[{"type":"ReturnLocalStmt","stmt":{"source":2,"file":0,"col":1,"row":3}}]}],"path":["g0","foo","hello"]}]}
-                    }
-                    """#.replacingOccurrences(of: "foo", with: package).data(using: .utf8)!
-            )
-        ]
+    let planFiles = planFiles ?? [makeExamplePlanFile(package: package)]
     let regoFiles =
         regoFiles ?? [
             Rego.BundleFile(
@@ -76,9 +78,11 @@ public func makeExampleBundle(
 }
 
 /// A plan-less bundle with `{"x": <x>}` at `root`. It can't activate without a plan bundle.
-public func makeDataOnlyBundle(root: String = "d", x: AST.RegoValue = 1) throws -> OPA.Bundle {
+public func makeDataOnlyBundle(root: String = "d", x: AST.RegoValue = 1, revision: String = "data-1") throws
+    -> OPA.Bundle
+{
     try makeExampleBundle(
-        manifest: OPA.Manifest(revision: "data-1", roots: [root]), planFiles: [], regoFiles: [],
+        manifest: OPA.Manifest(revision: revision, roots: [root]), planFiles: [], regoFiles: [],
         data: [root: ["x": x]])
 }
 
@@ -134,6 +138,8 @@ public func waitForBundleLoad(
         }
         try? await Task.sleep(for: pollInterval)
     }
+    // We check once more at the deadline.
+    if let update = bundleUpdateSnapshot(rt: rt, name: name), predicate?(update) ?? true { return update }
     return nil
 }
 
@@ -172,7 +178,24 @@ public func waitForBundleError(
         if let meta = rt.activeBundleMetadata()[name], meta.code != nil { return meta }
         try? await Task.sleep(for: pollInterval)
     }
+    // We check once more at the deadline.
+    if let meta = rt.activeBundleMetadata()[name], meta.code != nil { return meta }
     return nil
+}
+
+/// Polls `condition` until it returns true or the timeout elapses. Returns
+/// whether the condition was satisfied (checked once more at the deadline).
+public func waitUntil(
+    timeout: Duration = .seconds(10),
+    pollInterval: Duration = .milliseconds(20),
+    _ condition: @Sendable () -> Bool
+) async -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if condition() { return true }
+        try? await Task.sleep(for: pollInterval)
+    }
+    return condition()
 }
 
 /// Unwrap a successful (downloaded) bundle outcome or fail the test.
@@ -289,6 +312,7 @@ public func makeRESTClientBundleLoader(
     bundleName: String = "test",
     etag: String? = nil,
     httpClientConfig: OPA.HTTPClientConfigSource? = nil,
+    httpClientCache: OPA.HTTPClientCache? = nil,
     logger: Logger? = nil
 ) throws -> OPA.RESTClientBundleLoader {
     TestLogging.ensureBootstrapped()
@@ -299,6 +323,7 @@ public func makeRESTClientBundleLoader(
         etag: etag,
         headers: nil,
         httpClientConfig: httpClientConfig,
+        httpClientCache: httpClientCache,
         logger: logger
     )
 }

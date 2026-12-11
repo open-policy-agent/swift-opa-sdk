@@ -145,27 +145,6 @@ extension OPA.HTTPClientConfigSource {
         }
     }
 
-    /// Returns `provider`'s result, or throws `CancellationError` once this task
-    /// is cancelled, without waiting for a provider that ignores cancellation.
-    private static func abandoningOnCancel<T: Sendable>(
-        _ provider: @escaping @Sendable () async throws -> T
-    ) async throws -> T {
-        try Task.checkCancellation()
-        let (results, continuation) = AsyncThrowingStream<T, any Error>.makeStream()
-        let task = Task {
-            do {
-                continuation.yield(try await provider())
-                continuation.finish()
-            } catch {
-                continuation.finish(throwing: error)
-            }
-        }
-        // Iteration ends on cancellation, which also cancels the provider.
-        continuation.onTermination = { _ in task.cancel() }
-        for try await result in results { return result }
-        throw CancellationError()
-    }
-
     /// Warns when a provider closure in `source` makes the service's
     /// `client_tls` credential inert. `consumer` names what the client is for.
     static func warnIfClientTLSIgnored(
