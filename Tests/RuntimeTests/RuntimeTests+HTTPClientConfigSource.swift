@@ -819,6 +819,7 @@ final class CapturingLogHandler: LogHandler, @unchecked Sendable {
     struct Entry: Sendable {
         let level: Logger.Level
         let message: String
+        let metadata: Logger.Metadata
     }
 
     private let lock = NSLock()
@@ -833,11 +834,22 @@ final class CapturingLogHandler: LogHandler, @unchecked Sendable {
     }
 
     func log(event: LogEvent) {
-        lock.withLock { entries.append(Entry(level: event.level, message: event.message.description)) }
+        let entry = Entry(level: event.level, message: event.message.description, metadata: event.metadata ?? [:])
+        lock.withLock { entries.append(entry) }
     }
 
     /// Messages logged at or above `level`.
     func messages(atLeast level: Logger.Level) -> [String] {
         lock.withLock { entries.filter { $0.level >= level }.map(\.message) }
+    }
+
+    /// The metadata of each "Decision Log" console line.
+    var decisionLogLines: [Logger.Metadata] {
+        lock.withLock { entries.filter { $0.message == "Decision Log" }.map(\.metadata) }
+    }
+
+    /// The `event` JSON of each "Decision Log" console line.
+    var decisionLogEvents: [String] {
+        decisionLogLines.compactMap { $0["event"].map { "\($0)" } }
     }
 }

@@ -49,11 +49,19 @@ jobs:
           CHANGELOG_VERSION=$(grep -o -E '## [0-9.]+' CHANGELOG.md | head -n 1 | sed 's/## //' | grep -E '^[0-9.]+$' || echo "invalid")
           echo "version=$CHANGELOG_VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Get SDK version constant from PR
+        if: steps.check-release.outputs.result == 'true'
+        id: sdk-version
+        run: |
+          SDK_VERSION=$(sed -n -E 's/^ *static let sdkVersion = "([0-9.]+)"$/\1/p' Sources/Runtime/Version.swift | head -n 1)
+          echo "version=${SDK_VERSION:-invalid}" >> "$GITHUB_OUTPUT"
+
       - name: Verify release versions match
         if: steps.check-release.outputs.result == 'true'
         env:
           COMMIT_VERSION: ${{ steps.check-release.outputs.commit_version }}
           CHANGELOG_VERSION: ${{ steps.changelog.outputs.version }}
+          SDK_VERSION: ${{ steps.sdk-version.outputs.version }}
         run: |
           echo "ℹ️ Release Commit Detected"
           echo ""
@@ -65,9 +73,10 @@ jobs:
           echo "| --- | --- |"
           echo "| Commit matching \`^Release .*\` | $COMMIT_VERSION |"
           echo "| \`CHANGELOG.md\` | $CHANGELOG_VERSION |"
+          echo "| \`sdkVersion\` in \`Sources/Runtime/Version.swift\` | $SDK_VERSION |"
           echo ""
 
-          if [ "$COMMIT_VERSION" != "$CHANGELOG_VERSION" ]; then
+          if [ "$COMMIT_VERSION" != "$CHANGELOG_VERSION" ] || [ "$COMMIT_VERSION" != "$SDK_VERSION" ]; then
             echo "❌ Version mismatch detected! All sources must agree before creating a release." >&2
             exit 1
           fi

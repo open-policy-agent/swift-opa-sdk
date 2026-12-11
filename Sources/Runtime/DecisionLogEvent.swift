@@ -266,7 +266,7 @@ extension OPA.DecisionLogEvent {
     /// Encoder for event JSON.
     static let jsonEncoder: JSONEncoder = {
         let e = JSONEncoder()
-        e.outputFormatting = [.sortedKeys]
+        e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return e
     }()
 
@@ -274,7 +274,7 @@ extension OPA.DecisionLogEvent {
     /// console logger.
     static let consoleEncoder: JSONEncoder = {
         let e = JSONEncoder()
-        e.outputFormatting = [.sortedKeys]
+        e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         e.userInfo[DecisionError.asText] = true
         return e
     }()

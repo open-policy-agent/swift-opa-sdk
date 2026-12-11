@@ -234,16 +234,20 @@ struct DecisionLogUploaderTests {
 
 @Suite("ConsoleDecisionLogger")
 struct ConsoleDecisionLoggerTests {
-    @Test("emit writes the event as a JSON line")
-    func testEmit() {
+    @Test("emit logs \"Decision Log\" with type and the event's JSON as metadata, keeping null values")
+    func testEmit() throws {
         let capture = CapturingLogHandler()
         let logger = Logger(label: "test.console") { _ in capture }
-        OPA.ConsoleDecisionLogger.emit(makeTestEvent("con1"), using: logger)
+        var event = makeTestEvent("con1", input: ["user": .null, "role": "null", "n": 1])
+        event.error = .init(code: "eval_cancel_error", message: "m")
+        OPA.ConsoleDecisionLogger.emit(event, using: logger)
 
-        let lines = capture.messages(atLeast: .info)
-        #expect(lines.count == 1)
-        #expect(lines[0].contains("\"decision_id\":\"con1\""))
-        #expect(lines[0].contains("\"allowed\":true"))
+        #expect(capture.messages(atLeast: .info) == ["Decision Log"])
+        #expect(capture.decisionLogLines.first?["type"] == "openpolicyagent.org/decision_logs")
+        let json = String(decoding: try OPA.DecisionLogEvent.consoleEncoder.encode(event), as: UTF8.self)
+        #expect(capture.decisionLogEvents == [json])
+        #expect(json.contains(#""input":{"n":1,"role":"null","user":null}"#))
+        #expect(json.contains(#""error":"eval_cancel_error: m""#))
     }
 }
 
@@ -316,6 +320,15 @@ struct DecisionLogEventErrorTests {
         let console = try OPA.DecisionLogEvent.consoleEncoder.encode(event)
         let line = try #require(try JSONSerialization.jsonObject(with: console) as? [String: Any])
         #expect(line["error"] as? String == "eval_cancel_error: m")
+    }
+
+    @Test("event JSON leaves slashes unescaped, like OPA")
+    func testSlashesUnescaped() throws {
+        let event = OPA.DecisionLogEvent(decisionID: "s", path: "applications/demo", timestamp: Date())
+        for encoder in [OPA.DecisionLogEvent.jsonEncoder, OPA.DecisionLogEvent.consoleEncoder] {
+            let json = String(decoding: try encoder.encode(event), as: UTF8.self)
+            #expect(json.contains(#""path":"applications/demo""#))
+        }
     }
 }
 

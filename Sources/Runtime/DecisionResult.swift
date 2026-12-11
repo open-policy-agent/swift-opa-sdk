@@ -13,7 +13,7 @@ extension OPA {
 
         //public let Provenance types.ProvenanceV1 // wraps the bundle build/version information
 
-        public init(id: String = UUID().uuidString, result: Rego.ResultSet = Rego.ResultSet()) {
+        public init(id: String = UUID().uuidString.lowercased(), result: Rego.ResultSet = Rego.ResultSet()) {
             self.id = id
             self.result = result
         }

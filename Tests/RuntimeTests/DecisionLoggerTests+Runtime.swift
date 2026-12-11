@@ -87,10 +87,16 @@ struct RuntimeDecisionLoggingTests {
         let (rt, runTask) = try await startRuntime(config)
         defer { runTask.cancel() }
 
-        _ = try await rt.decision("data/foo/hello", input: ["user": "bob"])
+        let result = try await rt.decision("data/foo/hello", input: ["user": "bob"])
 
         let event = recorder.events.first
         #expect(recorder.events.count == 1)
+        // Generated IDs are lowercase UUIDs, like OPA's.
+        #expect(event?.decisionID == result.id)
+        #expect(UUID(uuidString: result.id)?.uuidString.lowercased() == result.id)
+        #expect(UUID(uuidString: rt.instanceID)?.uuidString.lowercased() == rt.instanceID)
+        #expect(event?.labels["id"] == rt.instanceID)
+        #expect(event?.labels["version"] == "swift-opa-sdk-\(OPA.Runtime.sdkVersion)")
         #expect(event?.path == "foo/hello")
         #expect(event?.input == ["user": "bob"])
         #expect(event?.result == 1)  // {"result": 1} unwrapped
@@ -422,7 +428,7 @@ struct RuntimeDecisionLoggingTests {
         #expect(events[0].bundles == ["test": .init(revision: bundle.manifest.revision)])
         // The console writes the error as text, like OPA's.
         #expect(
-            capture.messages(atLeast: .info).contains {
+            capture.decisionLogEvents.contains {
                 $0.contains(#""error":"eval_conflict_error: rule produced conflicting values""#)
             })
     }

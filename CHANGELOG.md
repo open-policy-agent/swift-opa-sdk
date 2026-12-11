@@ -20,6 +20,8 @@ It also adds decision logging, following OPA's `decision_logs` configuration.
  - The upload service's `response_header_timeout_seconds` bounds each decision log upload like a bundle fetch: it caps the wait for response headers, and then each wait for the next response body chunk. Uploads share the service's pooled HTTP client with its bundle and discovery fetches.
  - The new `triggerDecisionLogUpload()` method uploads the buffered events at once, with or without an active `run()`, and throws `RuntimeError(code: .decisionLogUploadError)` when the upload fails. In `manual` trigger mode, the only other upload is the one final upload of a buffer that a config change replaces (a new upload service or buffer policy), like OPA. When the last `run()` ends, manual mode has no final upload, though the trigger and config change uploads already queued still finish within the grace period. So call it after the last decision until it succeeds before stopping the Runtime.
  - A boot config with an invalid `decision_logs` section makes the `Runtime` initializer throw. A discovered config with one is rejected whole, and the active config stays in place.
+ - Events carry the labels `id` (the Runtime's `instanceID`) and `version` (`swift-opa-sdk-<version>`). Generated decision IDs and instance IDs are lowercase UUIDs, like OPA's.
+ - With `console` set, each event is logged at info level with the message `Decision Log`, and with `type: openpolicyagent.org/decision_logs` and the event's JSON (`event`) as metadata.
 
 ### Breaking Changes
 
