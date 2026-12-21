@@ -251,7 +251,7 @@ struct RuntimeHTTPBundleClientTLSAuthTests {
         defer { backgroundFetchTask.cancel() }
 
         let result = try #require(
-            await waitForBundleLoad(rt: rt, name: "test", timeout: .seconds(2)),
+            await waitForBundleLoad(rt: rt, name: "test"),
             "Expected a bundle outcome for 'test'")
         let _ = try requireBundleLoadFailure(result, context: "cert file missing")
     }
@@ -296,7 +296,7 @@ struct RuntimeHTTPBundleClientTLSAuthTests {
         defer { backgroundFetchTask.cancel() }
 
         let result = try #require(
-            await waitForBundleLoad(rt: rt, name: "test", timeout: .seconds(2)),
+            await waitForBundleLoad(rt: rt, name: "test"),
             "Expected a bundle outcome for 'test'")
         let _ = try requireBundleLoadFailure(result, context: "key file missing")
     }
@@ -478,7 +478,7 @@ struct RuntimeHTTPBundleClientTLSAuthTests {
         defer { backgroundFetchTask.cancel() }
 
         // Wait for first successful load.
-        let _ = await waitForBundleLoad(rt: rt, name: "test", timeout: .seconds(5))
+        let _ = await waitForBundleLoad(rt: rt, name: "test")
         guard rt.activeBundles()["test"]?.bundle != nil else {
             Issue.record(
                 "Expected initial load to succeed, got \(String(describing: rt.activeBundles()["test"]))")
@@ -593,7 +593,7 @@ struct RuntimeHTTPBundleClientTLSAuthTests {
         let backgroundFetchTask = Task { try await rt.run() }
         defer { backgroundFetchTask.cancel() }
 
-        let _ = await waitForBundleLoad(rt: rt, name: "test", timeout: .seconds(5))
+        let _ = await waitForBundleLoad(rt: rt, name: "test")
         let status = try #require(rt.activeBundles()["test"], "Expected bundle storage entry for 'test'")
         guard status.bundle != nil else {
             Issue.record("Expected bundle 'test' to be loaded, got \(status)")

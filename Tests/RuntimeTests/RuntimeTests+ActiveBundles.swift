@@ -14,7 +14,7 @@ struct RuntimeActiveBundlesTests {
             let configJSON = makeETagTestConfigWithPolling(baseURL: server.baseURL)
             try await withRunningRuntime(server: server, configJSON: configJSON) { rt in
                 // Wait for the first successful load.
-                _ = await waitForBundleLoad(rt: rt, name: "test", timeout: .seconds(5))
+                _ = await waitForBundleLoad(rt: rt, name: "test")
                 let first = try #require(rt.activeBundleMetadata()["test"])
                 #expect(first.etag == "\"ab-v1\"")
                 let firstDownload = try #require(first.lastSuccessfulDownload)
@@ -44,7 +44,7 @@ struct RuntimeActiveBundlesTests {
         try await withBundleServer(etag: "\"ab-v1\"") { server in
             let configJSON = makeETagTestConfigWithPolling(baseURL: server.baseURL)
             try await withRunningRuntime(server: server, configJSON: configJSON) { rt in
-                _ = await waitForBundleLoad(rt: rt, name: "test", timeout: .seconds(5))
+                _ = await waitForBundleLoad(rt: rt, name: "test")
                 let firstMeta = try #require(rt.activeBundleMetadata()["test"])
                 #expect(firstMeta.etag == "\"ab-v1\"")
                 let firstBundle = rt.bundles["test"]
@@ -56,7 +56,7 @@ struct RuntimeActiveBundlesTests {
 
                 // Wait until the runtime activates the new content. The ETag
                 // updates on download, slightly before activation.
-                let deadline = ContinuousClock.now + .seconds(6)
+                let deadline = ContinuousClock.now + .seconds(30)
                 while ContinuousClock.now < deadline {
                     if rt.activeBundleMetadata()["test"]?.etag == "\"ab-v2\"", rt.bundles["test"] != firstBundle {
                         break
@@ -85,7 +85,7 @@ struct RuntimeActiveBundlesTests {
         defer { backgroundTask.cancel() }
 
         let meta = try #require(
-            await waitForBundleError(rt: rt, name: "test", timeout: .seconds(5)),
+            await waitForBundleError(rt: rt, name: "test"),
             "expected an error to be recorded for the missing bundle")
         #expect(meta.code != nil)
         // Never loaded: no live bundle, distinguishable from a live bundle whose

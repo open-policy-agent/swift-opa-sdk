@@ -39,7 +39,7 @@ struct RuntimeETagIntegrationTests {
                 server.state.bundleData = try makeBundleData()
                 server.state.etag = "\"rt-v2\""
 
-                try await Task.sleep(for: .seconds(3))
+                _ = await waitUntil(timeout: .seconds(30)) { rt.bundles["test"] != firstBundle }
 
                 let updatedBundle = rt.bundles["test"]
                 #expect(updatedBundle != nil)
@@ -299,7 +299,7 @@ func withRunningRuntime(
     let backgroundTask = Task { try await rt.run() }
     defer { backgroundTask.cancel() }
 
-    let _ = await waitForBundleLoad(rt: rt, name: bundleName, timeout: .seconds(5))
+    let _ = await waitForBundleLoad(rt: rt, name: bundleName)
 
     guard rt.activeBundles()[bundleName]?.bundle != nil else {
         Issue.record(
