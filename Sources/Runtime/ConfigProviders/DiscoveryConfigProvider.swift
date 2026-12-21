@@ -209,7 +209,10 @@ extension OPA {
 
             do {
                 return try policySet.query(discoveryQuery)
-            } catch let error where error.code == .unknownQuery {
+            } catch {
+                // We check the code in a guard, because a `catch ... where` clause
+                // on this typed throw crashes the Swift 6.3 compiler.
+                guard error.code == .unknownQuery else { throw error }
                 let entrypoint = try queryToEntryPoint(discoveryQuery)
                 throw RuntimeError(
                     code: .invalidArgumentError,
