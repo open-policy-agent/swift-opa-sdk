@@ -112,7 +112,7 @@ struct RuntimeHTTPBundleOAuth2Tests {
         let backgroundFetchTask = Task { try await rt.run() }
         defer { backgroundFetchTask.cancel() }
 
-        let _ = await waitForBundleLoad(rt: rt, name: "test", timeout: .seconds(5))
+        let _ = await waitForBundleLoad(rt: rt, name: "test")
         let status = try #require(rt.activeBundles()["test"], "Expected bundle 'test' to be present")
         #expect(status.bundle != nil, "happy-path OAuth2 bundle load")
 

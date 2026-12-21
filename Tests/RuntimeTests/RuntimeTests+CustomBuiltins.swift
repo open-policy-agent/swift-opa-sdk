@@ -64,7 +64,7 @@ struct RuntimeCustomBuiltinsTests {
 
         let backgroundFetchTask = Task { try await rt.run() }
         defer { backgroundFetchTask.cancel() }
-        let _ = await waitForBundleLoad(rt: rt, name: "test", timeout: .seconds(1))
+        let _ = await waitForBundleLoad(rt: rt, name: "test")
 
         let bundleStorage = rt.activeBundles()
         #expect(bundleStorage.count == 1, "Expected exactly 1 succesful bundle load, got \(bundleStorage.count)")

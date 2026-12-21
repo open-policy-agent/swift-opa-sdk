@@ -104,7 +104,7 @@ struct RuntimeDiskBasedBundleTests {
 
         let backgroundFetchTask = Task { try await rt.run() }
         defer { backgroundFetchTask.cancel() }
-        let _ = await waitForBundleLoad(rt: rt, name: "test", timeout: .seconds(1))
+        let _ = await waitForBundleLoad(rt: rt, name: "test")
 
         let bundleStorage = rt.activeBundles()
         #expect(bundleStorage.count == 1, "Expected exactly 1 succesful bundle load, got \(bundleStorage.count)")
@@ -243,7 +243,7 @@ struct RuntimeDiskBasedBundleTests {
 
             // The source is invalid/missing, so every poll fails: the bundle is
             // never activated and an error is recorded in its status metadata.
-            let meta = await waitForBundleError(rt: rt, name: "test", timeout: .seconds(2))
+            let meta = await waitForBundleError(rt: rt, name: "test")
             #expect(meta?.code != nil, "expected a load error to be recorded")
             #expect(
                 rt.activeBundles()["test"]?.bundle == nil,

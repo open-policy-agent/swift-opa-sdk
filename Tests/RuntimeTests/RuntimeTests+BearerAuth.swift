@@ -100,7 +100,7 @@ struct RuntimeHTTPBundleBearerAuthTests {
         let backgroundFetchTask = Task { try await rt.run() }
         defer { backgroundFetchTask.cancel() }
 
-        let _ = await waitForBundleLoad(rt: rt, name: "test", timeout: .seconds(1))
+        let _ = await waitForBundleLoad(rt: rt, name: "test")
         let bundleStorage = rt.activeBundles()
         let bundleResult = try #require(
             bundleStorage.first, "Expected exactly 1 bundle, got \(bundleStorage.count)")
