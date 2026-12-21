@@ -15,37 +15,37 @@ permissions:
 
 jobs:
   ci:
-    name: Build Swift ${{ matrix.swift }}${{ matrix.xcode && format(', Xcode {0}', matrix.xcode) || '' }} (${{ matrix.os }})
+    name: Build Swift ${{ matrix.swift }}${{ matrix.xcode && format(', Xcode {0}', matrix.xcode) || '' }} (${{ matrix.container || matrix.os }})
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-26
             xcode: "26.2"
             swift: "6.2.3" # Our minimum toolchain, available in Xcode 26.2.
-          - os: ubuntu-24.04
-            swift: "6.2.3"
+          - os: macos-26
+            xcode: "26.4"
+            swift: "6.3"
+          - os: ubuntu-latest
+            swift: "6.2"
+            container: "swift:6.2"
+          - os: ubuntu-latest
+            swift: "6.3"
+            container: "swift:6.3"
     env:
       XCODE_VERSION: ${{ matrix.xcode }}
       DEVELOPER_DIR: "/Applications/Xcode_${{ matrix.xcode }}.app"
       SWIFT_VERSION: ${{ matrix.swift }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
       - name: Select Xcode version
         if: runner.os == 'macOS'
         run: |
           sudo xcode-select --switch "${DEVELOPER_DIR}/Contents/Developer"
           xcodebuild -version
-      - name: Setup Swiftly, installing toolchain version ${{ matrix.swift }}
-        if: runner.os == 'Linux'
-        run: |
-          echo "${SWIFT_VERSION}" >> .swift-version
-          ./tools/build/setup-swiftly.sh --install-swiftly
       - name: Show Swift version
         run: swift --version
       - name: Fail if Swift version does not match expected version (${{ matrix.swift }})
@@ -59,6 +59,17 @@ jobs:
             echo "**Version Mismatch**: Expected \`${SWIFT_VERSION}\`, got \`${ACTUAL}\`" >> $GITHUB_STEP_SUMMARY
             exit 1
           fi
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Setup zstd for GH cache (macOS)
+        if: runner.os == 'macOS'
+        run: brew install zstd
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          apt-get install -y make openssl zstd
       - name: Verify openssl available (for OpenSSL-dependent tests)
         run: |
           if ! command -v openssl >/dev/null 2>&1; then
@@ -70,15 +81,6 @@ jobs:
       - name: Lint
         run: make lint
 
-      - name: Setup zstd for GH cache (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install zstd
-      - name: Setup zstd for GH cache (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y zstd
       - name: Restore .build
         id: "restore-build"
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
