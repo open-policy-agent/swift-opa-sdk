@@ -3,6 +3,11 @@
 All notable changes to this project will be documented in this file. This
 project adheres to [Semantic Versioning](http://semver.org/).
 
+## 0.0.7
+
+This release fixes a Swift compiler crash that was breaking Swift 6.3 builds on some platforms. The project's CI workflows now target all of the same platforms and Swift versions that Swift OPA does.
+
+
 ## 0.0.6
 
 This release updates the library to use `swift-opa`'s 0.0.12 `PreparedPolicySet` type, greatly simplifying how bundles are activated and how decisions are created (#71).
